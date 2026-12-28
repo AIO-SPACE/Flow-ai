@@ -1,42 +1,81 @@
-"""Kaggle GPU training script for Flow-AI (AMP bf16/fp16 + streaming FineWeb-Edu & SmolTalk)."""
+"""Kaggle/GPU training script for Flow-AI 1B (~1.05B params) with 8-bit AdamW + streaming FineWeb-Edu."""
 
 from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import time
+from pathlib import Path
 
-# 1. Install Flow-AI from GitHub + HuggingFace datasets
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+# 1. Install Flow-AI from GitHub + datasets + bitsandbytes (for 15GB T4/P100 VRAM efficiency)
 REPO_DIR = Path("/kaggle/working/Flow-ai")
 if not REPO_DIR.exists():
     subprocess.run(
         ["git", "clone", "-b", "feat/flow-ai-core", "https://github.com/AIO-SPACE/Flow-ai.git", str(REPO_DIR)],
         check=True,
     )
-subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-e", str(REPO_DIR), "datasets", "tiktoken"], check=True)
+subprocess.run(
+    [sys.executable, "-m", "pip", "install", "-q", "-e", str(REPO_DIR), "datasets", "tiktoken", "bitsandbytes"],
+    check=False,
+)
 
 import torch  # noqa: E402
 from datasets import load_dataset  # noqa: E402
 
-from flow_ai.model import FlowTransformer, flow_nano_35m, quantize_model  # noqa: E402
+from flow_ai.model import FlowTransformer, flow_1b, quantize_model  # noqa: E402
 from flow_ai.training import FlowTokenizer, TrainingConfig, WSDScheduler  # noqa: E402
 from flow_ai.training.trainer import build_decoupled_optimizer  # noqa: E402
+
+
+def build_1b_optimizer(model: FlowTransformer, train_cfg: TrainingConfig) -> torch.optim.Optimizer:
+    """Use 8-bit AdamW when bitsandbytes is available so 1.1B fits comfortably inside 15GB T4/P100 VRAM."""
+    try:
+        import bitsandbytes as bnb  # type: ignore[import-not-found]
+
+        decay_params = []
+        no_decay_params = []
+        seen: set[int] = set()
+        for name, param in model.named_parameters():
+            if not param.requires_grad or id(param) in seen:
+                continue
+            seen.add(id(param))
+            if param.ndim >= 2 and "embed" not in name and "lm_head" not in name:
+                decay_params.append(param)
+            else:
+                no_decay_params.append(param)
+        print("[Optimizer] Using bitsandbytes AdamW8bit", flush=True)
+        return bnb.optim.AdamW8bit(
+            [
+                {"params": decay_params, "weight_decay": train_cfg.weight_decay},
+                {"params": no_decay_params, "weight_decay": 0.0},
+            ],
+            lr=train_cfg.learning_rate,
+            betas=train_cfg.betas,
+        )
+    except Exception:
+        print("[Optimizer] Fallback to PyTorch AdamW", flush=True)
+        return build_decoupled_optimizer(model, train_cfg)
 
 
 def main() -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"[Hardware] device={device}", flush=True)
     if device == "cuda":
-        print(f"[GPU] {torch.cuda.get_device_name(0)} | VRAM={torch.cuda.get_device_properties(0).total_memory / 1e9:.2f} GB", flush=True)
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
+        print(f"[GPU] {torch.cuda.get_device_name(0)} | VRAM={vram_gb:.2f} GB", flush=True)
 
     use_bf16 = device == "cuda" and torch.cuda.is_bf16_supported()
     amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    # Keep weights fp32 when using fp16 GradScaler; use bf16 weights directly when supported
+    if use_bf16:
+        torch.set_default_dtype(torch.bfloat16)
     scaler = torch.amp.GradScaler("cuda", enabled=(device == "cuda" and not use_bf16))
 
-    # 2. Stream FineWeb-Edu sample to train a 16K BPE tokenizer (keeping digits atomic)
+    # 2. Stream FineWeb-Edu sample to train an 8192-vocab atomic-digit BPE tokenizer
     print("[Tokenizer] Streaming FineWeb-Edu sample for BPE...", flush=True)
     fw_stream = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
     tok_texts: list[str] = []
@@ -47,19 +86,19 @@ def main() -> None:
     tokenizer = FlowTokenizer.train(tok_texts, vocab_size=8192, min_frequency=3, keep_digits_single=True)
     print(f"[Tokenizer] Trained vocab_size={tokenizer.vocab_size}", flush=True)
 
-    # 3. Initialize Flow-AI Nano (~35M-40M params, recurrent depth + MoE + MTP)
-    cfg = flow_nano_35m(vocab_size=tokenizer.vocab_size)
+    # 3. Initialize Flow-AI 1B (~1.05B total / ~657M active) with gradient checkpointing
+    cfg = flow_1b(vocab_size=tokenizer.vocab_size, use_gradient_checkpointing=True)
     cfg.max_seq_len = 512
     model = FlowTransformer(cfg).to(device)
     print(f"[Model] {json.dumps(model.count_parameters())}", flush=True)
 
     total_steps = 2000
-    grad_accum = 8
-    batch_size = 8
+    grad_accum = 32
+    batch_size = 1
     seq_len = 512
 
     train_cfg = TrainingConfig(
-        learning_rate=6e-4,
+        learning_rate=3e-4,
         min_lr_ratio=0.1,
         warmup_steps=100,
         total_steps=total_steps,
@@ -68,7 +107,7 @@ def main() -> None:
         mtp_weight=0.2,
         device=device,
     )
-    optimizer = build_decoupled_optimizer(model, train_cfg)
+    optimizer = build_1b_optimizer(model, train_cfg)
     scheduler = WSDScheduler(optimizer, train_cfg)
 
     # 4. Streaming pretraining loop
@@ -102,7 +141,7 @@ def main() -> None:
                 out = model(x, targets=y, mtp_weight=train_cfg.mtp_weight)
                 loss = out.loss / grad_accum
             scaler.scale(loss).backward()
-            step_loss += float(loss.item())
+            step_loss += float(loss.detach().item())
 
         scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -111,8 +150,8 @@ def main() -> None:
         lr = scheduler.step()
         running_loss += step_loss
 
-        if step % 50 == 0 or step == 1:
-            avg_l = running_loss / (50 if step > 1 else 1)
+        if step % 25 == 0 or step == 1:
+            avg_l = running_loss / (25 if step > 1 else 1)
             running_loss = 0.0
             tokens_seen = step * grad_accum * batch_size * seq_len
             print(
@@ -122,7 +161,7 @@ def main() -> None:
             )
 
         if step % 500 == 0 or step == total_steps:
-            ckpt_dir = Path("/kaggle/working/flow_ai_gpu_ckpt")
+            ckpt_dir = Path("/kaggle/working/flow_ai_1b_ckpt")
             model.save_checkpoint(ckpt_dir, extra_state={"step": step})
             tokenizer.save(ckpt_dir / "tokenizer.json")
             print(f"[Saved] {ckpt_dir} at step {step}", flush=True)

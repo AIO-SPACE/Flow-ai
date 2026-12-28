@@ -1,6 +1,6 @@
 {
-  "id": "aiomusic/flow-ai-gpu-training",
-  "title": "Flow-AI GPU Training (FineWeb-Edu + SmolTalk)",
+  "id": "aiomusic/flow-ai-1b-gpu",
+  "title": "flow-ai-1b-gpu",
   "code_file": "flow_ai_gpu_train.py",
   "language": "python",
   "kernel_type": "script",

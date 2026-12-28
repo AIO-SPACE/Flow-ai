@@ -319,10 +319,10 @@ class SharedRoutedMoE(nn.Module):
             selected_x = flat_x[token_indices]
             expert_out = expert(selected_x)
             weights = topk_weights[token_indices, slot_indices].unsqueeze(-1)
-            routed_out.index_add_(0, token_indices, expert_out * weights)
+            routed_out.index_add_(0, token_indices, (expert_out * weights).to(routed_out.dtype))
 
         if self.shared_experts is not None:
-            routed_out = routed_out + self.shared_experts(flat_x)
+            routed_out = routed_out + self.shared_experts(flat_x).to(routed_out.dtype)
 
         # Track expert load and update aux-free balancing bias when training
         with torch.no_grad():
