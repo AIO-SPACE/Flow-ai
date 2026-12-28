@@ -188,6 +188,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     chat_p.add_argument("--model", help="Remote model name")
     chat_p.add_argument("--api-key", default="empty")
 
+    exp_p = sub.add_parser("export-gguf", help="Export a Llama-compatible FlowTransformer checkpoint to GGUF")
+    exp_p.add_argument("--checkpoint", required=True, help="Checkpoint directory containing model.pt & tokenizer.json")
+    exp_p.add_argument("--out", required=True, help="Output .gguf file path")
+    exp_p.add_argument("--name", default="Flow-AI", help="Model name in GGUF metadata")
+    exp_p.add_argument("--quant", choices=["f32", "f16", "q8_0"], default="f16")
+
     args = parser.parse_args(argv)
     if args.command == "info":
         return cmd_info()
@@ -197,6 +203,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_solve(args)
     if args.command == "chat":
         return cmd_chat(args)
+    if args.command == "export-gguf":
+        from flow_ai.export import export_flow_to_gguf
+
+        model = FlowTransformer.load_checkpoint(args.checkpoint)
+        tok = FlowTokenizer.load(f"{args.checkpoint}/tokenizer.json")
+        out = export_flow_to_gguf(
+            model=model,
+            tokenizer=tok,
+            out_path=args.out,
+            model_name=args.name,
+            quant_type=args.quant,
+        )
+        print(f"Exported GGUF: {out}")
+        return 0
     return 1
 
 

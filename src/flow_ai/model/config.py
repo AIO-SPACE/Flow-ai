@@ -271,3 +271,25 @@ def flow_1b(vocab_size: int = 49152, use_gradient_checkpointing: bool = True) ->
         mtp_steps=2,
         use_gradient_checkpointing=use_gradient_checkpointing,
     )
+
+
+def flow_mobile_llama(vocab_size: int = 8192) -> FlowConfig:
+    """Llama-compatible dense mobile preset (~45M params) directly exportable to GGUF."""
+    return FlowConfig(
+        vocab_size=vocab_size,
+        d_model=512,
+        n_layers=12,
+        n_heads=8,
+        n_kv_heads=2,
+        d_ff=1408,
+        max_seq_len=2048,
+        rope_theta=10000.0,
+        qk_norm=False,
+        attention_logit_softcap=None,
+        final_logit_softcap=None,
+        tie_word_embeddings=True,
+        sliding_window=None,
+        loop_count=1,
+        moe_layers=(),
+        mtp_steps=0,
+    )

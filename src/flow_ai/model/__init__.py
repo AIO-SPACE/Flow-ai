@@ -5,6 +5,7 @@ from flow_ai.model.config import (
     flow_1b,
     flow_micro_125m,
     flow_mini_350m,
+    flow_mobile_llama,
     flow_nano_35m,
     flow_tiny_dev,
 )
@@ -37,6 +38,7 @@ __all__ = [
     "flow_1b",
     "flow_micro_125m",
     "flow_mini_350m",
+    "flow_mobile_llama",
     "flow_nano_35m",
     "flow_tiny_dev",
     "model_size_bytes",
