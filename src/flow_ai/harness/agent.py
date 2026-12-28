@@ -30,6 +30,7 @@ class AgentConfig:
     adaptive_compute: bool = True
     default_strategy: str = "react"  # "fast", "react", "self_consistency", "tree_of_thought"
     escalate_on_failure: bool = True
+    compact_tool_prompt: bool = False
     search_config: SearchConfig = field(default_factory=SearchConfig)
     system_prompt: str = (
         "You are Flow-AI, a precise small-parameter reasoning assistant. "
@@ -69,10 +70,12 @@ class FlowAgent:
         self.controller = controller or AdaptiveComputeController()
 
     def _build_prompt(self, query: str, memory_context: str) -> str:
-        parts = [
-            f"<|system|>\n{self.config.system_prompt}",
-            f"Available tools (invoke with <|tool_call|>{{\"name\": \"...\", \"argument\": \"...\"}}<|/tool_call|>):\n{self.tools.describe()}",
-        ]
+        tool_block = (
+            f"Tools: {', '.join(self.tools.names())}."
+            if self.config.compact_tool_prompt
+            else f"Available tools (invoke with <|tool_call|>{{\"name\": \"...\", \"argument\": \"...\"}}<|/tool_call|>):\n{self.tools.describe()}"
+        )
+        parts = [f"<|system|>\n{self.config.system_prompt}", tool_block]
         if memory_context:
             parts.append(memory_context)
         parts.append(f"<|user|>\n{query}\n<|assistant|>")
