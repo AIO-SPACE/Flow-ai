@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Checkpoints, artifacts, and databases
+checkpoints/
+runs/
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.sqlite
+*.db
+.flow_ai_memory/
