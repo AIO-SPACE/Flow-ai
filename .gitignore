@@ -15,11 +15,13 @@ venv/
 
 # Checkpoints, artifacts, and databases
 checkpoints/
+models/
 runs/
 *.pt
 *.pth
 *.safetensors
 *.bin
+*.gguf
 *.sqlite
 *.db
 .flow_ai_memory/

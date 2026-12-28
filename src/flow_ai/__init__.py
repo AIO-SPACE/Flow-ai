@@ -9,6 +9,7 @@ from flow_ai.harness import (
     ConstraintVerifier,
     FlowAgent,
     FlowModelBackend,
+    GGUFBackend,
     HybridMemoryStore,
     MathVerifier,
     OpenAICompatibleBackend,
@@ -21,6 +22,9 @@ from flow_ai.harness import (
 from flow_ai.model import (
     FlowConfig,
     FlowTransformer,
+    export_to_gguf,
+    flow_gguf_compat,
+    load_gguf_metadata,
     quantize_model,
 )
 from flow_ai.training import (
@@ -48,6 +52,7 @@ __all__ = [
     "FlowTokenizer",
     "FlowTrainer",
     "FlowTransformer",
+    "GGUFBackend",
     "GRPOConfig",
     "GRPOTrainer",
     "HybridMemoryStore",
@@ -60,5 +65,8 @@ __all__ = [
     "TrainingConfig",
     "VerifierSuite",
     "__version__",
+    "export_to_gguf",
+    "flow_gguf_compat",
+    "load_gguf_metadata",
     "quantize_model",
 ]

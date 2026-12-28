@@ -244,3 +244,38 @@ def flow_mini_350m(vocab_size: int = 49152) -> FlowConfig:
         moe_intermediate_size=1280,
         mtp_steps=2,
     )
+
+
+def flow_gguf_compat(
+    vocab_size: int = 32768,
+    d_model: int = 384,
+    n_layers: int = 8,
+    n_heads: int = 8,
+    n_kv_heads: int = 2,
+    d_ff: int = 1024,
+    max_seq_len: int = 2048,
+    qk_norm: bool = True,
+    tie_word_embeddings: bool = True,
+    rope_theta: float = 10000.0,
+) -> FlowConfig:
+    """Dense FlowConfig directly exportable to GGUF (`qwen3` with QK-norm, `llama` without)."""
+    return FlowConfig(
+        vocab_size=vocab_size,
+        d_model=d_model,
+        n_layers=n_layers,
+        n_heads=n_heads,
+        n_kv_heads=n_kv_heads,
+        d_ff=d_ff,
+        max_seq_len=max_seq_len,
+        rope_theta=rope_theta,
+        rope_scaling_factor=1.0,
+        qk_norm=qk_norm,
+        attention_logit_softcap=None,
+        final_logit_softcap=None,
+        tie_word_embeddings=tie_word_embeddings,
+        sliding_window=None,
+        loop_count=1,
+        moe_layers=(),
+        mtp_steps=0,
+    )
+

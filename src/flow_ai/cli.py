@@ -5,16 +5,20 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Sequence
+from contextlib import nullcontext
+from pathlib import Path
+from typing import Any
 
 from flow_ai.eval.benchmark import evaluate_harness
 from flow_ai.harness.agent import FlowAgent
-from flow_ai.harness.backend import FlowModelBackend, OpenAICompatibleBackend
+from flow_ai.harness.backend import FlowModelBackend, GGUFBackend, OpenAICompatibleBackend
 from flow_ai.model.config import (
     flow_micro_125m,
     flow_mini_350m,
     flow_nano_35m,
     flow_tiny_dev,
 )
+from flow_ai.model.gguf import export_to_gguf, load_gguf_metadata
 from flow_ai.model.quantize import quantize_model
 from flow_ai.model.transformer import FlowTransformer
 from flow_ai.training.tokenizer import FlowTokenizer
@@ -83,8 +87,90 @@ def cmd_benchmark() -> int:
     return 0
 
 
+def cmd_export_gguf(args: argparse.Namespace) -> int:
+    ckpt_dir = Path(args.checkpoint)
+    tok_path = Path(args.tokenizer) if args.tokenizer else (ckpt_dir / "tokenizer.json")
+    model = FlowTransformer.load_checkpoint(ckpt_dir)
+    tok = FlowTokenizer.load(tok_path)
+    summary = export_to_gguf(
+        model,
+        tok,
+        args.output,
+        quantize=args.dtype,
+        model_name=args.name,
+        arch=args.arch,
+        drop_mtp=args.drop_mtp,
+    )
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    meta = load_gguf_metadata(args.gguf)["metadata"]
+    has_chat_tmpl = bool(meta.get("tokenizer.chat_template"))
+    use_chat = not args.raw and (args.chat or has_chat_tmpl)
+
+    with GGUFBackend(
+        args.gguf,
+        ctx_size=args.ctx_size,
+        threads=args.threads,
+        chat_mode=use_chat,
+    ) as backend:
+        if args.prompt is not None:
+            res = backend.generate(
+                args.prompt,
+                max_tokens=args.max_tokens,
+                temperature=args.temp,
+                top_p=args.top_p,
+                n=1,
+            )[0]
+            print(res.text)
+            return 0
+
+        history: list[dict[str, str]] = []
+        if args.system:
+            history.append({"role": "system", "content": args.system})
+
+        while True:
+            try:
+                user_text = input("You: ").strip()
+            except EOFError:
+                break
+            if not user_text or user_text.lower() in {"exit", "quit", "/exit", "/quit"}:
+                break
+            if use_chat:
+                history.append({"role": "user", "content": user_text})
+                out = backend.chat(
+                    history,
+                    max_tokens=args.max_tokens,
+                    temperature=args.temp,
+                    top_p=args.top_p,
+                )
+                history.append({"role": "assistant", "content": out.text})
+                print(f"Assistant: {out.text}")
+            else:
+                out = backend.generate(
+                    user_text,
+                    max_tokens=args.max_tokens,
+                    temperature=args.temp,
+                    top_p=args.top_p,
+                    n=1,
+                )[0]
+                print(f"Model: {out.text}")
+    return 0
+
+
 def cmd_solve(args: argparse.Namespace) -> int:
-    if args.base_url and args.model:
+    ctx_mgr: Any = nullcontext()
+    if args.gguf:
+        backend: Any = GGUFBackend(
+            args.gguf,
+            ctx_size=args.ctx_size,
+            threads=args.threads,
+            chat_mode=args.chat_mode,
+        )
+        ctx_mgr = backend
+    elif args.base_url and args.model:
         backend = OpenAICompatibleBackend(
             model=args.model, base_url=args.base_url, api_key=args.api_key
         )
@@ -97,20 +183,21 @@ def cmd_solve(args: argparse.Namespace) -> int:
 
         backend = SimulatedWeakSLMBackend()
 
-    if args.compact:
-        from flow_ai.harness.agent import AgentConfig
+    with ctx_mgr:
+        if args.compact:
+            from flow_ai.harness.agent import AgentConfig
 
-        agent_cfg = AgentConfig(
-            compact_tool_prompt=True,
-            max_refinements=0,
-            use_memory=False,
-            escalate_on_failure=False,
-            system_prompt="Flow-AI reasoning assistant.",
-        )
-        agent = FlowAgent(backend=backend, config=agent_cfg)
-    else:
-        agent = FlowAgent(backend=backend)
-    res = agent.solve(args.query, strategy=args.strategy)
+            agent_cfg = AgentConfig(
+                compact_tool_prompt=True,
+                max_refinements=0,
+                use_memory=False,
+                escalate_on_failure=False,
+                system_prompt="Flow-AI reasoning assistant.",
+            )
+            agent = FlowAgent(backend=backend, config=agent_cfg)
+        else:
+            agent = FlowAgent(backend=backend)
+        res = agent.solve(args.query, strategy=args.strategy)
     print(
         json.dumps(
             {
@@ -134,10 +221,35 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub.add_parser("info", help="Inspect Flow-AI parameter-efficient model presets")
     sub.add_parser("benchmark", help="Run baseline vs. Flow-AI capability benchmark")
 
+    exp_p = sub.add_parser("export-gguf", help="Export a FlowTransformer checkpoint to GGUF")
+    exp_p.add_argument("--checkpoint", required=True, help="Saved checkpoint directory")
+    exp_p.add_argument("--output", required=True, help="Target .gguf file path")
+    exp_p.add_argument("--dtype", choices=["f32", "f16", "q8_0"], default="f16")
+    exp_p.add_argument("--name", default="Flow-AI", help="Model name stored in GGUF metadata")
+    exp_p.add_argument("--arch", choices=["auto", "qwen3", "llama"], default="auto")
+    exp_p.add_argument("--drop-mtp", action="store_true", help="Omit auxiliary MTP heads if present")
+    exp_p.add_argument("--tokenizer", help="Optional path to tokenizer.json")
+
+    run_p = sub.add_parser("run", help="Run a .gguf model directly via llama.cpp")
+    run_p.add_argument("--gguf", required=True, help="Path to .gguf model file")
+    run_p.add_argument("-p", "--prompt", help="Prompt for single-turn inference (omit for interactive chat)")
+    run_p.add_argument("--system", help="Optional system prompt for interactive chat")
+    run_p.add_argument("-n", "--max-tokens", type=int, default=512)
+    run_p.add_argument("-c", "--ctx-size", type=int, default=2048)
+    run_p.add_argument("--temp", type=float, default=0.7)
+    run_p.add_argument("--top-p", type=float, default=0.95)
+    run_p.add_argument("-t", "--threads", type=int, default=None)
+    run_p.add_argument("--chat", action="store_true", help="Force chat template mode")
+    run_p.add_argument("--raw", action="store_true", help="Force raw prompt completion mode")
+
     solve_p = sub.add_parser("solve", help="Solve a prompt using FlowAgent")
     solve_p.add_argument("query", help="Prompt or task to solve")
     solve_p.add_argument("--strategy", choices=["fast", "react", "self_consistency", "tree_of_thought"])
     solve_p.add_argument("--checkpoint", help="Path to saved FlowTransformer checkpoint directory")
+    solve_p.add_argument("--gguf", help="Path to local .gguf model file")
+    solve_p.add_argument("--ctx-size", type=int, default=2048)
+    solve_p.add_argument("-t", "--threads", type=int, default=None)
+    solve_p.add_argument("--chat-mode", action="store_true", help="Use chat completions API for GGUF")
     solve_p.add_argument("--compact", action="store_true", help="Use compact prompt format for tiny trained checkpoints")
     solve_p.add_argument("--base-url", help="OpenAI-compatible endpoint base URL")
     solve_p.add_argument("--model", help="Remote model name")
@@ -148,6 +260,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_info()
     if args.command == "benchmark":
         return cmd_benchmark()
+    if args.command == "export-gguf":
+        return cmd_export_gguf(args)
+    if args.command == "run":
+        return cmd_run(args)
     if args.command == "solve":
         return cmd_solve(args)
     return 1

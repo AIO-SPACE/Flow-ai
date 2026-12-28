@@ -56,3 +56,22 @@ Run the full end-to-end training, Skew-JSD distillation, GRPO RL, INT8 quantizat
 ```bash
 python scripts/train_and_eval.py
 ```
+
+## GGUF Export & Direct Inference (`llama.cpp`)
+
+Flow-AI supports exporting dense `flow_gguf_compat` checkpoints (`qwen3` with QK-RMSNorm or `llama` without) directly to GGUF v3 (`f32`, `f16`, or `q8_0`) and running any `.gguf` model directly via `GGUFBackend` (`llama-server`):
+
+```bash
+# Train a GGUF-compatible tool-reasoning FlowTransformer and export to .gguf
+python scripts/train_and_export_gguf.py --output-dir ~/models --dtype q8_0
+
+# Export any compatible PyTorch checkpoint to GGUF
+flow-ai export-gguf --checkpoint runs/flow_gguf_reasoner --output ~/models/flow-ai-reasoner-q8_0.gguf --dtype q8_0
+
+# Run any .gguf model directly (chat or single prompt)
+flow-ai run --gguf ~/models/Qwen3-0.6B-Q4_K_M.gguf -p "Write a Python function to reverse a string."
+
+# Solve tasks with FlowAgent (tools + verifiers + search) backed by a local .gguf file
+flow-ai solve "Compute 347 * 289 - 1943" --gguf ~/models/flow-ai-reasoner-q8_0.gguf --compact --strategy react
+```
+

@@ -2,10 +2,16 @@
 
 from flow_ai.model.config import (
     FlowConfig,
+    flow_gguf_compat,
     flow_micro_125m,
     flow_mini_350m,
     flow_nano_35m,
     flow_tiny_dev,
+)
+from flow_ai.model.gguf import (
+    export_to_gguf,
+    load_gguf_metadata,
+    validate_gguf_export_config,
 )
 from flow_ai.model.layers import (
     FlowBlock,
@@ -33,10 +39,14 @@ __all__ = [
     "RotaryEmbedding",
     "SharedRoutedMoE",
     "SwiGLU",
+    "export_to_gguf",
+    "flow_gguf_compat",
     "flow_micro_125m",
     "flow_mini_350m",
     "flow_nano_35m",
     "flow_tiny_dev",
+    "load_gguf_metadata",
     "model_size_bytes",
     "quantize_model",
+    "validate_gguf_export_config",
 ]

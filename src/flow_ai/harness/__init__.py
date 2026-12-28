@@ -4,8 +4,10 @@ from flow_ai.harness.agent import AgentConfig, AgentResult, FlowAgent
 from flow_ai.harness.backend import (
     FlowModelBackend,
     GenerationResult,
+    GGUFBackend,
     ModelBackend,
     OpenAICompatibleBackend,
+    find_llama_server,
 )
 from flow_ai.harness.memory import HybridMemoryStore, MemoryEntry
 from flow_ai.harness.search import (
@@ -47,6 +49,7 @@ __all__ = [
     "ConstraintVerifier",
     "FlowAgent",
     "FlowModelBackend",
+    "GGUFBackend",
     "GenerationResult",
     "HybridMemoryStore",
     "MathVerifier",
@@ -66,6 +69,7 @@ __all__ = [
     "best_of_n",
     "extract_code_block",
     "extract_final_answer",
+    "find_llama_server",
     "math_answers_equivalent",
     "normalize_math_value",
     "safe_eval_math",
