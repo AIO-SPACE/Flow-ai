@@ -144,6 +144,7 @@ def cmd_chat(args: argparse.Namespace) -> int:
         backend=backend,
         system_prompt=args.system_prompt,
         compact_tool_prompt=True,
+        max_history_turns=3,
         temperature=args.temperature,
     )
     print("Flow-AI Chat ready. Type 'exit' or 'quit' to stop.", flush=True)
