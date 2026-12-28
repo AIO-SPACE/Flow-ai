@@ -62,8 +62,10 @@ class SFTDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         examples: Sequence[SFTExample],
         tokenizer: FlowTokenizer,
         max_seq_len: int = 256,
+        pad_to_max: bool = True,
     ) -> None:
         self.samples: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self.lengths: list[int] = []
         pad_id = tokenizer.pad_id
 
         for ex in examples:
@@ -83,10 +85,12 @@ class SFTDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
                 for i, tok in enumerate(y_ids)
             ]
 
-            pad_len = max_seq_len - len(x_ids)
-            if pad_len > 0:
-                x_ids = x_ids + [pad_id] * pad_len
-                masked_y = masked_y + [-100] * pad_len
+            self.lengths.append(len(x_ids))
+            if pad_to_max:
+                pad_len = max_seq_len - len(x_ids)
+                if pad_len > 0:
+                    x_ids = x_ids + [pad_id] * pad_len
+                    masked_y = masked_y + [-100] * pad_len
 
             self.samples.append(
                 (
@@ -100,6 +104,66 @@ class SFTDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         return self.samples[idx]
+
+
+def make_sft_collate_fn(pad_id: int, multiple_of: int = 8):
+    """Collate variable-length SFT samples by padding only to the batch max length."""
+
+    def _collate(
+        batch: Sequence[tuple[torch.Tensor, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        raw_max = max(x.shape[0] for x, _ in batch)
+        target_len = ((raw_max + multiple_of - 1) // multiple_of) * multiple_of
+        bsz = len(batch)
+        xs = torch.full((bsz, target_len), pad_id, dtype=torch.long)
+        ys = torch.full((bsz, target_len), -100, dtype=torch.long)
+        for i, (x, y) in enumerate(batch):
+            seq_len = x.shape[0]
+            xs[i, :seq_len] = x
+            ys[i, :seq_len] = y
+        return xs, ys
+
+    return _collate
+
+
+class BucketBatchSampler:
+    """Group similar-length examples into mini-batches to minimize padding overhead."""
+
+    def __init__(
+        self,
+        lengths: Sequence[int],
+        batch_size: int,
+        shuffle: bool = True,
+        seed: int = 42,
+    ) -> None:
+        self.lengths = list(lengths)
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.rng = random.Random(seed)
+
+    def __len__(self) -> int:
+        return (len(self.lengths) + self.batch_size - 1) // self.batch_size
+
+    def __iter__(self):
+        indices = list(range(len(self.lengths)))
+        if self.shuffle:
+            self.rng.shuffle(indices)
+            # Sort within mega-batches of 8*batch_size to preserve randomness while slashing padding
+            mega = self.batch_size * 8
+            for start in range(0, len(indices), mega):
+                indices[start : start + mega] = sorted(
+                    indices[start : start + mega], key=lambda idx: self.lengths[idx]
+                )
+        else:
+            indices.sort(key=lambda idx: self.lengths[idx])
+
+        batches = [
+            indices[i : i + self.batch_size]
+            for i in range(0, len(indices), self.batch_size)
+        ]
+        if self.shuffle:
+            self.rng.shuffle(batches)
+        yield from batches
 
 
 class CurriculumMixer:

@@ -103,6 +103,7 @@ class FlowTokenizer:
         vocab_size: int = 1024,
         min_frequency: int = 2,
         special_tokens: Iterable[str] = SPECIAL_TOKENS,
+        keep_digits_single: bool = True,
     ) -> FlowTokenizer:
         """Train byte-level BPE merges over an iterable of texts."""
         tokenizer = cls(special_tokens=special_tokens)
@@ -124,13 +125,19 @@ class FlowTokenizer:
         vocab = dict(tokenizer.vocab)
         num_merges = vocab_size - base_size
 
+        def _has_digit(tok: str) -> bool:
+            return any("0" <= ch <= "9" for ch in tok)
+
         for _ in range(num_merges):
             pair_counts: Counter[tuple[str, str]] = Counter()
             for word, freq in word_freqs.items():
                 if len(word) < 2:
                     continue
                 for i in range(len(word) - 1):
-                    pair_counts[(word[i], word[i + 1])] += freq
+                    pair = (word[i], word[i + 1])
+                    if keep_digits_single and (_has_digit(pair[0]) or _has_digit(pair[1])):
+                        continue
+                    pair_counts[pair] += freq
 
             if not pair_counts:
                 break

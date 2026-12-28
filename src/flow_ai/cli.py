@@ -127,6 +127,40 @@ def cmd_solve(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_chat(args: argparse.Namespace) -> int:
+    from flow_ai.harness.chat import FlowChatSession
+
+    if args.base_url and args.model:
+        backend = OpenAICompatibleBackend(
+            model=args.model, base_url=args.base_url, api_key=args.api_key
+        )
+    else:
+        ckpt = args.checkpoint or "runs/flow_trained"
+        model = FlowTransformer.load_checkpoint(ckpt)
+        tok = FlowTokenizer.load(f"{ckpt}/tokenizer.json")
+        backend = FlowModelBackend(model=model, tokenizer=tok, use_speculative_greedy=False)
+
+    session = FlowChatSession(
+        backend=backend,
+        system_prompt=args.system_prompt,
+        compact_tool_prompt=True,
+        temperature=args.temperature,
+    )
+    print("Flow-AI Chat ready. Type 'exit' or 'quit' to stop.", flush=True)
+    while True:
+        try:
+            user_msg = input("You> ").strip()
+        except EOFError:
+            break
+        if not user_msg:
+            continue
+        if user_msg.lower() in ("exit", "quit", "/exit", "/quit"):
+            break
+        reply = session.reply(user_msg)
+        print(f"Flow-AI> {reply.text}", flush=True)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="flow-ai", description="Flow-AI CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -143,6 +177,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     solve_p.add_argument("--model", help="Remote model name")
     solve_p.add_argument("--api-key", default="empty", help="API key for OpenAI-compatible server")
 
+    chat_p = sub.add_parser("chat", help="Interactive multi-turn chat with a Flow-AI checkpoint")
+    chat_p.add_argument("--checkpoint", default="runs/flow_trained", help="Checkpoint directory")
+    chat_p.add_argument("--system-prompt", default="You are Flow-AI, a helpful, concise small-parameter AI assistant.")
+    chat_p.add_argument("--temperature", type=float, default=0.0)
+    chat_p.add_argument("--base-url", help="OpenAI-compatible endpoint base URL")
+    chat_p.add_argument("--model", help="Remote model name")
+    chat_p.add_argument("--api-key", default="empty")
+
     args = parser.parse_args(argv)
     if args.command == "info":
         return cmd_info()
@@ -150,6 +192,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_benchmark()
     if args.command == "solve":
         return cmd_solve(args)
+    if args.command == "chat":
+        return cmd_chat(args)
     return 1
 
 

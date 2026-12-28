@@ -12,6 +12,7 @@ from flow_ai.harness import (
     CodeTestVerifier,
     ConstraintVerifier,
     FlowAgent,
+    FlowChatSession,
     FlowModelBackend,
     HybridMemoryStore,
     MathVerifier,
@@ -141,3 +142,14 @@ def test_flow_model_backend_end_to_end() -> None:
     res = agent.solve("Compute 2+2", strategy="fast")
     assert isinstance(res.answer, str)
     assert backend.score("hello", " world") <= 0.0
+
+
+def test_flow_chat_session_multi_turn_and_tools() -> None:
+    backend = SimulatedWeakSLMBackend()
+    mem = HybridMemoryStore(":memory:")
+    chat = FlowChatSession(backend=backend, memory=mem, compact_tool_prompt=False)
+    rep1 = chat.reply("Compute 347 * 289 - 1943 step by step")
+    assert "98340" in rep1.text
+    assert len(chat.history) == 2
+    assert mem.count() == 1
+

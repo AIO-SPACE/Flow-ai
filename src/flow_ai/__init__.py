@@ -5,9 +5,12 @@ from flow_ai.harness import (
     AgentConfig,
     AgentResult,
     CalculatorTool,
+    ChatReply,
+    ChatTurn,
     CodeTestVerifier,
     ConstraintVerifier,
     FlowAgent,
+    FlowChatSession,
     FlowModelBackend,
     HybridMemoryStore,
     MathVerifier,
@@ -30,6 +33,7 @@ from flow_ai.training import (
     GRPOConfig,
     GRPOTrainer,
     TrainingConfig,
+    transfer_compatible_weights,
 )
 
 __version__ = "0.2.0"
@@ -39,10 +43,13 @@ __all__ = [
     "AgentConfig",
     "AgentResult",
     "CalculatorTool",
+    "ChatReply",
+    "ChatTurn",
     "CodeTestVerifier",
     "ConstraintVerifier",
     "DistillationLoss",
     "FlowAgent",
+    "FlowChatSession",
     "FlowConfig",
     "FlowModelBackend",
     "FlowTokenizer",
@@ -61,4 +68,5 @@ __all__ = [
     "VerifierSuite",
     "__version__",
     "quantize_model",
+    "transfer_compatible_weights",
 ]

@@ -23,6 +23,7 @@ from flow_ai.training import (
     collect_verified_traces,
     compute_grpo_advantages,
     grpo_loss,
+    transfer_compatible_weights,
 )
 
 
@@ -156,3 +157,25 @@ def test_trainer_reduces_loss_on_corpus() -> None:
         trainer.train_epoch(dl)
     eval_after = trainer.evaluate(dl)
     assert eval_after["eval_loss"] < eval_before["eval_loss"]
+
+
+def test_continual_weight_transfer_and_atomic_digits() -> None:
+    tok = FlowTokenizer.train(
+        ["Hello Flow-AI calculate 12345 and 67890"] * 6,
+        vocab_size=310,
+        min_frequency=2,
+        keep_digits_single=True,
+    )
+    # Digits must remain single-character tokens so numeric copying generalizes
+    digit_ids = tok.encode("98340")
+    assert len(digit_ids) == 5
+
+    src_cfg = FlowConfig(vocab_size=269, d_model=64, n_layers=2, n_heads=2, n_kv_heads=1, d_ff=128, max_seq_len=64)
+    dst_cfg = FlowConfig(vocab_size=tok.vocab_size, d_model=96, n_layers=3, n_heads=3, n_kv_heads=1, d_ff=192, max_seq_len=128)
+    src = FlowTransformer(src_cfg)
+    dst = FlowTransformer(dst_cfg)
+
+    stats = transfer_compatible_weights(src, dst, src_vocab=FlowTokenizer.byte_fallback().vocab, dst_vocab=tok.vocab)
+    assert stats["transferred_tensors"] > 0
+    assert stats["transferred_tokens"] >= 269
+

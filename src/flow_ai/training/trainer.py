@@ -203,3 +203,45 @@ class FlowTrainer:
             directory,
             extra_state={"global_step": self.global_step},
         )
+
+
+def transfer_compatible_weights(
+    src_model: FlowTransformer,
+    dst_model: FlowTransformer,
+    src_vocab: dict[str, int] | None = None,
+    dst_vocab: dict[str, int] | None = None,
+) -> dict[str, int]:
+    """Warm-start ``dst_model`` by transferring overlapping weights/embeddings from ``src_model``."""
+    src_state = src_model.state_dict()
+    dst_state = dst_model.state_dict()
+    transferred_tensors = 0
+    transferred_tokens = 0
+
+    with torch.no_grad():
+        for name, dst_param in dst_state.items():
+            if name not in src_state:
+                continue
+            src_param = src_state[name]
+            if name == "embed_tokens.weight" and src_vocab is not None and dst_vocab is not None:
+                copy_d = min(src_param.shape[1], dst_param.shape[1])
+                for tok, dst_id in dst_vocab.items():
+                    src_id = src_vocab.get(tok)
+                    if src_id is not None and dst_id < dst_param.shape[0] and src_id < src_param.shape[0]:
+                        dst_param[dst_id, :copy_d].copy_(src_param[src_id, :copy_d])
+                        transferred_tokens += 1
+                transferred_tensors += 1
+                continue
+
+            if src_param.ndim == dst_param.ndim:
+                slices = tuple(slice(0, min(s, d)) for s, d in zip(src_param.shape, dst_param.shape, strict=True))
+                dst_param[slices].copy_(src_param[slices])
+                transferred_tensors += 1
+
+        if dst_model.config.tie_word_embeddings:
+            dst_model.lm_head.weight = dst_model.embed_tokens.weight
+
+    return {
+        "transferred_tensors": transferred_tensors,
+        "transferred_tokens": transferred_tokens,
+    }
+

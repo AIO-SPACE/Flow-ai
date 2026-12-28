@@ -7,6 +7,7 @@ from flow_ai.harness.backend import (
     ModelBackend,
     OpenAICompatibleBackend,
 )
+from flow_ai.harness.chat import ChatReply, ChatTurn, FlowChatSession
 from flow_ai.harness.memory import HybridMemoryStore, MemoryEntry
 from flow_ai.harness.search import (
     AdaptiveComputeController,
@@ -43,9 +44,12 @@ __all__ = [
     "AgentConfig",
     "AgentResult",
     "CalculatorTool",
+    "ChatReply",
+    "ChatTurn",
     "CodeTestVerifier",
     "ConstraintVerifier",
     "FlowAgent",
+    "FlowChatSession",
     "FlowModelBackend",
     "GenerationResult",
     "HybridMemoryStore",
