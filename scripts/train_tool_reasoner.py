@@ -36,8 +36,8 @@ def format_agent_prompt(query: str, tools: ToolRegistry) -> str:
 
 def build_reasoning_datasets(
     tools: ToolRegistry,
-    n_train: int = 240,
-    n_val: int = 16,
+    n_train: int = 520,
+    n_val: int = 24,
     seed: int = 42,
 ) -> tuple[list[SFTExample], list[dict[str, str]]]:
     """Generate diverse arithmetic, combinatorics, and algebra tool-use + turn-2 SFT examples."""
@@ -111,6 +111,7 @@ def build_reasoning_datasets(
                     "query": query,
                     "expected": expected if tool_name == "calculator" else tool_out,
                     "tool": tool_name,
+                    "tool_call": turn1_resp,
                 }
             )
 
@@ -121,28 +122,36 @@ def main() -> None:
     t0 = time.time()
     torch.manual_seed(42)
     tools = ToolRegistry.default()
-    sft_examples, held_out = build_reasoning_datasets(tools, n_train=240, n_val=16, seed=42)
+    sft_examples, held_out = build_reasoning_datasets(tools, n_train=520, n_val=24, seed=42)
 
-    corpus_texts = [f"{ex.prompt}{ex.response}" for ex in sft_examples]
-    # Keep vocab compact (~420) so single digits and math tokens remain cleanly separable
-    tokenizer = FlowTokenizer.train(corpus_texts, vocab_size=420, min_frequency=2)
+    # Train BPE merges on structural template phrases ONLY so numbers stay clean 1-char digits!
+    structural_phrases = [
+        "Flow-AI reasoning assistant. Tools: calculator, python, solver. ",
+        '{"name": "calculator", "argument": ""} ',
+        '{"name": "solver", "argument": ""} ',
+        "Compute comb( , ) + factorial( ) Solve ANSWER: ",
+    ] * 10
+    tokenizer = FlowTokenizer.train(structural_phrases, vocab_size=330, min_frequency=2)
 
-    sample_lens = [len(tokenizer.encode(f"{e.prompt}{e.response}", add_bos=True, add_eos=True)) for e in sft_examples]
+    sample_lens = [
+        len(tokenizer.encode(f"{e.prompt}{e.response}", add_bos=True, add_eos=True))
+        for e in sft_examples
+    ]
     max_len = max(sample_lens) + 4
     print(f"[Setup] examples={len(sft_examples)} vocab={tokenizer.vocab_size} max_len={max_len}", flush=True)
 
     sft_ds = SFTDataset(sft_examples, tokenizer, max_seq_len=max_len)
-    train_dl = DataLoader(sft_ds, batch_size=24, shuffle=True)
-    eval_dl = DataLoader(sft_ds, batch_size=24, shuffle=False)
+    train_dl = DataLoader(sft_ds, batch_size=32, shuffle=True)
+    eval_dl = DataLoader(sft_ds, batch_size=32, shuffle=False)
 
     teacher_cfg = FlowConfig(
         vocab_size=tokenizer.vocab_size,
-        d_model=160,
-        n_layers=5,
+        d_model=128,
+        n_layers=4,
         n_heads=4,
         n_kv_heads=2,
-        d_ff=448,
-        max_seq_len=192,
+        d_ff=384,
+        max_seq_len=256,
         qk_norm=True,
         tie_word_embeddings=True,
         mtp_steps=0,
@@ -153,31 +162,32 @@ def main() -> None:
         n_layers=3,
         n_heads=4,
         n_kv_heads=2,
-        d_ff=320,
-        max_seq_len=192,
+        d_ff=288,
+        max_seq_len=256,
         qk_norm=True,
         tie_word_embeddings=True,
         loop_count=2,
-        loop_start_layer=0,
+        loop_start_layer=1,
         loop_end_layer=3,
         moe_layers=(1,),
         n_routed_experts=4,
         n_shared_experts=1,
         n_activated_experts=2,
-        moe_intermediate_size=160,
+        moe_intermediate_size=144,
         mtp_steps=1,
     )
 
     teacher = FlowTransformer(teacher_cfg)
     student = FlowTransformer(student_cfg)
 
-    # 1. Train dense teacher
-    n_teacher_epochs = 8
+    # 1. Train dense teacher through copying phase transition
+    n_teacher_epochs = 16
     teacher_trainer = FlowTrainer(
         teacher,
         TrainingConfig(
-            learning_rate=4e-3,
-            warmup_steps=15,
+            learning_rate=5e-3,
+            min_lr_ratio=0.1,
+            warmup_steps=20,
             total_steps=len(train_dl) * n_teacher_epochs,
             scheduler_type="wsd",
             mtp_weight=0.0,
@@ -185,43 +195,60 @@ def main() -> None:
     )
     for ep in range(n_teacher_epochs):
         t_train_stats = teacher_trainer.train_epoch(train_dl)
-        print(f"[Teacher ep {ep+1}/{n_teacher_epochs}] loss={t_train_stats['avg_loss']:.4f}", flush=True)
+        if (ep + 1) % 4 == 0 or ep == 0:
+            print(f"[Teacher ep {ep+1}/{n_teacher_epochs}] loss={t_train_stats['avg_loss']:.4f}", flush=True)
     t_eval = teacher_trainer.evaluate(eval_dl)
 
     # 2. Skew-JSD distillation + MTP into smaller recurrent+MoE student
-    n_student_epochs = 10
+    n_student_epochs = 20
     student_trainer = FlowTrainer(
         student,
         TrainingConfig(
-            learning_rate=5e-3,
-            warmup_steps=15,
+            learning_rate=6e-3,
+            min_lr_ratio=0.1,
+            warmup_steps=20,
             total_steps=len(train_dl) * n_student_epochs,
             scheduler_type="wsd",
-            mtp_weight=0.25,
+            mtp_weight=0.2,
         ),
         teacher=teacher,
-        distill_loss_fn=DistillationLoss(mode="jsd", temperature=1.8, ce_weight=0.5),
+        distill_loss_fn=DistillationLoss(mode="jsd", temperature=1.5, ce_weight=0.5),
     )
     s_eval_before = student_trainer.evaluate(eval_dl)
     for ep in range(n_student_epochs):
         s_train_stats = student_trainer.train_epoch(train_dl)
-        print(f"[Student Distill ep {ep+1}/{n_student_epochs}] loss={s_train_stats['avg_loss']:.4f}", flush=True)
+        if (ep + 1) % 4 == 0 or ep == 0 or ep == n_student_epochs - 1:
+            print(f"[Student Distill ep {ep+1}/{n_student_epochs}] loss={s_train_stats['avg_loss']:.4f}", flush=True)
     s_eval_after = student_trainer.evaluate(eval_dl)
 
-    # 3. Verifiable RL (GRPO) refinement on live tool-augmented tasks
+    # 3. Verifiable RL (GRPO) refinement across BOTH Turn 1 (tool call) & Turn 2 (answer copy)
     ref_student = FlowTransformer(student_cfg)
     ref_student.load_state_dict(student.state_dict())
 
-    rl_cases = [
-        ("Compute 47 * 19 + 123", "1016"),
-        ("Compute comb(10, 3) + factorial(4)", "144"),
-        ("Solve 5*x - 10 = 2*x + 11", "7"),
-        ("Compute 88 * 14 - 32", "1200"),
-    ]
-    prompt_to_expected = {format_agent_prompt(q, tools): exp for q, exp in rl_cases}
+    rl_cases: list[tuple[str, str]] = []
+    for query, tool_name, arg, expected in [
+        ("Compute 47 * 19 + 123", "calculator", "47 * 19 + 123", "1016"),
+        ("Compute comb(10, 3) + factorial(4)", "calculator", "comb(10, 3) + factorial(4)", "144"),
+        ("Solve 5*x - 10 = 2*x + 11", "solver", "5*x - 10 = 2*x + 11", "7"),
+        ("Compute 88 * 14 - 32", "calculator", "88 * 14 - 32", "1200"),
+    ]:
+        p1 = format_agent_prompt(query, tools)
+        tc = json.dumps({"name": tool_name, "argument": arg})
+        p2 = f"{p1}<|tool_call|>{tc}<|/tool_call|>\n<|tool_result|>{expected}<|/tool_result|>\n"
+        rl_cases.append((p1, expected))
+        rl_cases.append((p2, expected))
+    prompt_to_expected = dict(rl_cases)
 
     def grpo_reward(prompt: str, completion: str) -> float:
         expected = prompt_to_expected[prompt]
+        if "<|tool_result|>" in prompt:
+            ext = extract_final_answer(completion)
+            if ext is not None and ext.strip("[]") == expected.strip("[]"):
+                return 1.0
+            if "ANSWER:" in completion:
+                return 0.2
+            return -0.2
+
         call = tools.parse_tool_call(completion)
         if call is not None:
             t_name, t_arg = call
@@ -230,9 +257,7 @@ def main() -> None:
                 return 1.0
             if res.success:
                 return 0.3
-        ext = extract_final_answer(completion)
-        if ext is not None and MathVerifier(expected_answer=expected).verify(ext).passed:
-            return 1.0
+            return 0.05
         return -0.2
 
     grpo = GRPOTrainer(
@@ -242,18 +267,22 @@ def main() -> None:
         reward_fn=grpo_reward,
         config=GRPOConfig(
             group_size=4,
-            max_new_tokens=40,
+            max_new_tokens=45,
             temperature=0.6,
             learning_rate=3e-4,
-            ppo_epochs=1,
+            ppo_epochs=2,
         ),
     )
     grpo_history = []
     rl_prompts = list(prompt_to_expected.keys())
-    for step_idx in range(3):
+    for step_idx in range(4):
         g_stats = grpo.step(rl_prompts)
         grpo_history.append(g_stats)
-        print(f"[GRPO step {step_idx+1}/3] mean_reward={g_stats['mean_reward']:.3f} loss={g_stats['loss']:.4f}", flush=True)
+        print(
+            f"[GRPO step {step_idx+1}/4] mean_reward={g_stats['mean_reward']:.3f} "
+            f"max_reward={g_stats['max_reward']:.3f} loss={g_stats['loss']:.4f}",
+            flush=True,
+        )
 
     # 4. Save checkpoint + measure INT8 quantization
     out_dir = Path("runs/flow_trained")
@@ -261,14 +290,14 @@ def main() -> None:
     tokenizer.save(out_dir / "tokenizer.json")
     _, q8_stats = quantize_model(student, bits=8)
 
-    # 5. Evaluate trained student on held-out queries: Raw single-pass vs. FlowAgent
+    # 5. Evaluate trained student on held-out queries: Raw single-pass vs. FlowAgent (reference-free verifier!)
     backend = FlowModelBackend(model=student, tokenizer=tokenizer, use_speculative_greedy=False)
     agent = FlowAgent(
         backend=backend,
         tools=tools,
         config=AgentConfig(
             max_tool_turns=3,
-            max_refinements=1,
+            max_refinements=0,
             use_memory=False,
             adaptive_compute=False,
             default_strategy="react",
@@ -288,14 +317,14 @@ def main() -> None:
         raw_out = backend.generate(raw_prompt, max_tokens=48, temperature=0.0, n=1)[0].text
         raw_ok = exp.strip("[]") in (extract_final_answer(raw_out) or raw_out)
 
-        res = agent.solve(q, verifier=MathVerifier(expected_answer=exp), strategy="react")
-        agent_ok = res.verified or (exp.strip("[]") == res.answer.strip("[]"))
+        res = agent.solve(q, verifier=MathVerifier(), strategy="react")
+        agent_ok = MathVerifier(expected_answer=exp.strip("[]")).verify(res.answer.strip("[]")).passed
 
         if raw_ok:
             raw_correct += 1
         if agent_ok:
             agent_correct += 1
-        if len(sample_predictions) < 6:
+        if len(sample_predictions) < 8:
             sample_predictions.append(
                 {
                     "query": q,

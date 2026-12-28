@@ -144,12 +144,13 @@ class GRPOTrainer:
                 for row in gen_ids:
                     seq_list = row.tolist()
                     # Trim trailing pad/eos repetitions after first eos
+                    comp_end = len(seq_list)
                     if eos_id in seq_list[len(p_ids) :]:
                         first_eos = seq_list.index(eos_id, len(p_ids))
+                        comp_end = first_eos
                         seq_list = seq_list[: first_eos + 1]
-                    completion_text = self.tokenizer.decode(
-                        seq_list[len(p_ids) :], skip_special_tokens=True
-                    )
+                    comp_ids = [tid for tid in seq_list[len(p_ids) : comp_end] if tid != pad_id]
+                    completion_text = self.tokenizer.decode(comp_ids, skip_special_tokens=False)
                     rewards.append(float(self.reward_fn(prompt, completion_text)))
                     all_seqs.append(seq_list)
                     prompt_lens.append(len(p_ids))
@@ -217,6 +218,7 @@ def collect_verified_traces(
     """Rejection Sampling Fine-Tuning (STaR / RFT): keep only verified positive completions."""
     device = next(model.parameters()).device
     eos_id = tokenizer.eos_id
+    pad_id = tokenizer.pad_id
     accepted: list[SFTExample] = []
 
     was_training = model.training
@@ -239,7 +241,8 @@ def collect_verified_traces(
                     seq = row.tolist()[len(p_ids) :]
                     if eos_id in seq:
                         seq = seq[: seq.index(eos_id)]
-                    comp = tokenizer.decode(seq, skip_special_tokens=True)
+                    seq = [tid for tid in seq if tid != pad_id]
+                    comp = tokenizer.decode(seq, skip_special_tokens=False)
                     if comp not in seen_completions and verifier_fn(prompt, comp):
                         seen_completions.add(comp)
                         accepted.append(SFTExample(prompt=prompt, response=comp))

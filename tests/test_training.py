@@ -100,20 +100,41 @@ def test_grpo_math_and_trainer_step() -> None:
     assert float(loss_shifted["kl_div"].item()) > 0.0
 
     tok = FlowTokenizer.byte_fallback()
-    cfg = FlowConfig(vocab_size=tok.vocab_size, d_model=64, n_layers=2, n_heads=2, n_kv_heads=1, d_ff=128, max_seq_len=64)
+    cfg = FlowConfig(
+        vocab_size=tok.vocab_size,
+        d_model=64,
+        n_layers=2,
+        n_heads=2,
+        n_kv_heads=1,
+        d_ff=128,
+        max_seq_len=64,
+        tie_word_embeddings=False,
+    )
     policy = FlowTransformer(cfg)
     ref = FlowTransformer(cfg)
     ref.load_state_dict(policy.state_dict())
+
+    seen_completions: list[str] = []
+
+    def tracking_reward(p: str, c: str) -> float:
+        seen_completions.append(c)
+        return 1.0 if "<|tool_call|>" in c else 0.0
+
+    tool_id = tok.vocab["<|tool_call|>"]
+    with torch.no_grad():
+        policy.lm_head.weight[tool_id].add_(8.0)
 
     trainer = GRPOTrainer(
         policy=policy,
         ref_policy=ref,
         tokenizer=tok,
-        reward_fn=lambda p, c: 1.0 if len(c) > 0 else 0.0,
-        config=GRPOConfig(group_size=2, max_new_tokens=8, ppo_epochs=1),
+        reward_fn=tracking_reward,
+        config=GRPOConfig(group_size=2, max_new_tokens=6, temperature=0.1, ppo_epochs=1),
     )
     stats = trainer.step(["2+2="])
     assert "mean_reward" in stats and "loss" in stats
+    assert len(seen_completions) == 2
+    assert any("<|tool_call|>" in c for c in seen_completions)
 
     verified = collect_verified_traces(policy, tok, ["2+2="], lambda p, c: True, n_samples=2, max_new_tokens=6)
     assert len(verified) >= 1
