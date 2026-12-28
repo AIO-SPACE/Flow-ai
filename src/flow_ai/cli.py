@@ -10,6 +10,7 @@ from flow_ai.eval.benchmark import evaluate_harness
 from flow_ai.harness.agent import FlowAgent
 from flow_ai.harness.backend import FlowModelBackend, OpenAICompatibleBackend
 from flow_ai.model.config import (
+    flow_1b,
     flow_micro_125m,
     flow_mini_350m,
     flow_nano_35m,
@@ -26,6 +27,7 @@ def cmd_info() -> int:
         "flow-nano-35m": flow_nano_35m(32768),
         "flow-micro-125m": flow_micro_125m(32768),
         "flow-mini-350m": flow_mini_350m(49152),
+        "flow-1b": flow_1b(49152),
     }
     rows = []
     for name, cfg in presets.items():

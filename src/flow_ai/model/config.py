@@ -64,6 +64,7 @@ class FlowConfig:
 
     # Multi-Token Prediction (MTP) for planning & self-speculative decoding
     mtp_steps: int = 0
+    use_gradient_checkpointing: bool = False
 
     def __post_init__(self) -> None:
         if self.d_model % self.n_heads != 0:
@@ -243,4 +244,30 @@ def flow_mini_350m(vocab_size: int = 49152) -> FlowConfig:
         n_activated_experts=2,
         moe_intermediate_size=1280,
         mtp_steps=2,
+    )
+
+
+def flow_1b(vocab_size: int = 49152, use_gradient_checkpointing: bool = True) -> FlowConfig:
+    """1B-class flagship SLM (~1.05B total params, ~657M active per token, 24 layers + MoE)."""
+    return FlowConfig(
+        vocab_size=vocab_size,
+        d_model=1536,
+        n_layers=24,
+        n_heads=16,
+        n_kv_heads=4,
+        d_ff=4096,
+        max_seq_len=8192,
+        rope_theta=500000.0,
+        qk_norm=True,
+        tie_word_embeddings=True,
+        sliding_window=2048,
+        sliding_window_pattern=4,
+        loop_count=1,
+        moe_layers=tuple(range(2, 23, 2)),
+        n_routed_experts=8,
+        n_shared_experts=1,
+        n_activated_experts=2,
+        moe_intermediate_size=1280,
+        mtp_steps=2,
+        use_gradient_checkpointing=use_gradient_checkpointing,
     )

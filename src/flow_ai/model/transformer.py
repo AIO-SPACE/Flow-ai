@@ -151,13 +151,33 @@ class FlowTransformer(nn.Module):
                 h = h + self.loop_step_embeds[loop_step]
             prev_loop_step = loop_step
 
-            h, aux_loss = self.layers[layer_idx](
-                h,
-                attention_mask=attention_mask,
-                kv_cache=kv_cache,
-                cache_slot=exec_idx,
-                start_pos=start_pos,
-            )
+            if (
+                self.training
+                and self.config.use_gradient_checkpointing
+                and kv_cache is None
+                and torch.is_grad_enabled()
+                and not self.layers[layer_idx].is_moe
+            ):
+                block = self.layers[layer_idx]
+                h, aux_loss = torch.utils.checkpoint.checkpoint(
+                    lambda inp, _blk=block, _mask=attention_mask, _slot=exec_idx, _pos=start_pos: _blk(
+                        inp,
+                        attention_mask=_mask,
+                        kv_cache=None,
+                        cache_slot=_slot,
+                        start_pos=_pos,
+                    ),
+                    h,
+                    use_reentrant=False,
+                )
+            else:
+                h, aux_loss = self.layers[layer_idx](
+                    h,
+                    attention_mask=attention_mask,
+                    kv_cache=kv_cache,
+                    cache_slot=exec_idx,
+                    start_pos=start_pos,
+                )
             total_aux_loss = total_aux_loss + aux_loss
             if collected_hidden is not None:
                 collected_hidden.append(h)

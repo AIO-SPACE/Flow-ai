@@ -9,6 +9,7 @@ from flow_ai.model import (
     FlowConfig,
     FlowTransformer,
     QuantizedLinear,
+    flow_1b,
     flow_tiny_dev,
     model_size_bytes,
     quantize_model,
@@ -106,3 +107,20 @@ def test_quantized_linear_and_model_compression(bits: int) -> None:
     logits_fp = model(inp).logits
     logits_q = q_model(inp).logits
     assert logits_fp.shape == logits_q.shape
+
+
+def test_gradient_checkpointing_and_flow_1b_preset() -> None:
+    cfg_1b = flow_1b()
+    assert cfg_1b.d_model == 1536
+    assert cfg_1b.n_layers == 24
+    assert cfg_1b.use_gradient_checkpointing is True
+
+    cfg = flow_tiny_dev(vocab_size=64)
+    cfg.use_gradient_checkpointing = True
+    model = FlowTransformer(cfg).train()
+    x = torch.randint(0, 64, (2, 10))
+    y = torch.randint(0, 64, (2, 10))
+    out = model(x, targets=y)
+    assert out.loss is not None
+    out.loss.backward()
+    assert model.embed_tokens.weight.grad is not None

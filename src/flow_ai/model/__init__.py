@@ -2,6 +2,7 @@
 
 from flow_ai.model.config import (
     FlowConfig,
+    flow_1b,
     flow_micro_125m,
     flow_mini_350m,
     flow_nano_35m,
@@ -33,6 +34,7 @@ __all__ = [
     "RotaryEmbedding",
     "SharedRoutedMoE",
     "SwiGLU",
+    "flow_1b",
     "flow_micro_125m",
     "flow_mini_350m",
     "flow_nano_35m",
