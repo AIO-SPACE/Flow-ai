@@ -13,7 +13,7 @@ from torch.utils.data import DataLoader
 from flow_ai.harness.agent import AgentConfig, FlowAgent
 from flow_ai.harness.backend import FlowModelBackend
 from flow_ai.harness.tools import ToolRegistry, safe_eval_math
-from flow_ai.harness.verifier import MathVerifier, extract_final_answer
+from flow_ai.harness.verifier import MathVerifier, extract_final_answer, math_answers_equivalent
 from flow_ai.model.config import FlowConfig
 from flow_ai.model.quantize import quantize_model
 from flow_ai.model.transformer import FlowTransformer
@@ -318,7 +318,10 @@ def main() -> None:
         raw_ok = exp.strip("[]") in (extract_final_answer(raw_out) or raw_out)
 
         res = agent.solve(q, verifier=MathVerifier(), strategy="react")
-        agent_ok = MathVerifier(expected_answer=exp.strip("[]")).verify(res.answer.strip("[]")).passed
+        if exp.startswith("["):
+            agent_ok = res.answer.strip() == exp.strip()
+        else:
+            agent_ok = math_answers_equivalent(res.answer, exp)
 
         if raw_ok:
             raw_correct += 1

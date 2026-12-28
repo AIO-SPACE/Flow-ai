@@ -97,7 +97,19 @@ def cmd_solve(args: argparse.Namespace) -> int:
 
         backend = SimulatedWeakSLMBackend()
 
-    agent = FlowAgent(backend=backend)
+    if args.compact:
+        from flow_ai.harness.agent import AgentConfig
+
+        agent_cfg = AgentConfig(
+            compact_tool_prompt=True,
+            max_refinements=0,
+            use_memory=False,
+            escalate_on_failure=False,
+            system_prompt="Flow-AI reasoning assistant.",
+        )
+        agent = FlowAgent(backend=backend, config=agent_cfg)
+    else:
+        agent = FlowAgent(backend=backend)
     res = agent.solve(args.query, strategy=args.strategy)
     print(
         json.dumps(
@@ -126,6 +138,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     solve_p.add_argument("query", help="Prompt or task to solve")
     solve_p.add_argument("--strategy", choices=["fast", "react", "self_consistency", "tree_of_thought"])
     solve_p.add_argument("--checkpoint", help="Path to saved FlowTransformer checkpoint directory")
+    solve_p.add_argument("--compact", action="store_true", help="Use compact prompt format for tiny trained checkpoints")
     solve_p.add_argument("--base-url", help="OpenAI-compatible endpoint base URL")
     solve_p.add_argument("--model", help="Remote model name")
     solve_p.add_argument("--api-key", default="empty", help="API key for OpenAI-compatible server")
