@@ -10,6 +10,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 from flow_ai.model.config import FlowConfig
 from flow_ai.model.layers import FlowBlock, KVCache, MTPModule, RMSNorm, SharedRoutedMoE
@@ -44,6 +45,7 @@ class FlowTransformer(nn.Module):
     def __init__(self, config: FlowConfig) -> None:
         super().__init__()
         self.config = config
+        self.gradient_checkpointing: bool = False
 
         self.embed_tokens = nn.Embedding(config.vocab_size, config.d_model)
         self.emb_dropout = nn.Dropout(config.dropout) if config.dropout > 0.0 else nn.Identity()
@@ -69,6 +71,10 @@ class FlowTransformer(nn.Module):
 
         self.apply(self._init_weights)
         self._scale_residual_projections()
+
+    def set_gradient_checkpointing(self, enabled: bool = True) -> None:
+        """Enable or disable activation checkpointing across transformer blocks during training."""
+        self.gradient_checkpointing = bool(enabled)
 
     def _init_weights(self, module: nn.Module) -> None:
         std = self.config.initializer_range
@@ -244,14 +250,36 @@ class FlowTransformer(nn.Module):
                     h = h + self.loop_step_embeds[embed_idx]
             prev_loop_step = loop_step
 
-            h, aux_loss = self.layers[layer_idx](
-                h,
-                attention_mask=attention_mask,
-                kv_cache=kv_cache,
-                cache_slot=exec_idx,
-                start_pos=start_pos,
-                top_k_override=top_k_override,
-            )
+            if (
+                self.gradient_checkpointing
+                and self.training
+                and kv_cache is None
+                and torch.is_grad_enabled()
+            ):
+                if not h.requires_grad:
+                    h = h.detach().requires_grad_(True)
+                block = self.layers[layer_idx]
+                h, aux_loss = torch_checkpoint(
+                    lambda x, _b=block, _am=attention_mask, _cs=exec_idx, _sp=start_pos, _tk=top_k_override: _b(
+                        x,
+                        attention_mask=_am,
+                        kv_cache=None,
+                        cache_slot=_cs,
+                        start_pos=_sp,
+                        top_k_override=_tk,
+                    ),
+                    h,
+                    use_reentrant=False,
+                )
+            else:
+                h, aux_loss = self.layers[layer_idx](
+                    h,
+                    attention_mask=attention_mask,
+                    kv_cache=kv_cache,
+                    cache_slot=exec_idx,
+                    start_pos=start_pos,
+                    top_k_override=top_k_override,
+                )
             total_aux_loss = total_aux_loss + aux_loss
             if collected_hidden is not None:
                 collected_hidden.append(h)

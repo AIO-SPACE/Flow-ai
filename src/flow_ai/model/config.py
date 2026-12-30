@@ -68,6 +68,7 @@ class FlowConfig:
     # Dynamic parameter scaling & effort control ("low", "medium", "high")
     enable_dynamic_scaling: bool = True
     max_dynamic_loops: int | None = None
+    explicit_head_dim: int | None = None
 
     # Omni multimodal configuration (vision + audio)
     vision_enabled: bool = False
@@ -78,7 +79,12 @@ class FlowConfig:
     audio_sample_rate: int = 16000
 
     def __post_init__(self) -> None:
-        if self.d_model % self.n_heads != 0:
+        if self.explicit_head_dim is not None:
+            if self.explicit_head_dim <= 0 or self.explicit_head_dim % 2 != 0:
+                raise ValueError(
+                    f"explicit_head_dim ({self.explicit_head_dim}) must be a positive even integer."
+                )
+        elif self.d_model % self.n_heads != 0:
             raise ValueError(
                 f"d_model ({self.d_model}) must be divisible by n_heads ({self.n_heads})."
             )
@@ -113,6 +119,8 @@ class FlowConfig:
 
     @property
     def head_dim(self) -> int:
+        if self.explicit_head_dim is not None:
+            return self.explicit_head_dim
         return self.d_model // self.n_heads
 
     @property

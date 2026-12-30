@@ -23,7 +23,7 @@ class RMSNorm(nn.Module):
         orig_dtype = x.dtype
         x_f32 = x.float()
         inv_rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return (x_f32 * inv_rms).to(orig_dtype) * self.weight
+        return (x_f32 * inv_rms * self.weight.float()).to(orig_dtype)
 
 
 class RotaryEmbedding(nn.Module):

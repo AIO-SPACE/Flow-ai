@@ -76,4 +76,25 @@ flow-ai run --gguf ~/models/flow-ai-omni-text-q8_0.gguf -p "What are you?"
 flow-ai solve "Compute 347 * 289 - 1943" --gguf ~/models/flow-ai-reasoner-q8_0.gguf --effort medium --compact
 ```
 
+## Multi-Domain Weight Fusion, Uncensoring & Free Cloud GPU Studio
+
+Fuse domain specialists (Chat/Reasoning + Code + Math + Uncensored) tensor-by-tensor using streaming DARE-TIES/TIES/SLERP/Task-Arithmetic, orthogonalize refusal directions cleanly (`flow_ai.training.fusion`), run LoRA SFT calibration, and export quantized GGUFs (`Q8_0` & `Q4_K_M`):
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/AIO-SPACE/Flow-ai/blob/main/notebooks/flow_omni_gpu.ipynb)
+
+```bash
+# CPU/GPU zero-dependency fusion of Qwen3-0.6B domain specialists -> uncensored Q8_0 + Q4_K_M GGUFs
+python scripts/fuse_and_uncensor.py \
+  --family qwen3-0.6b \
+  --method dare_ties \
+  --abliterate \
+  --lora-steps 20
+
+# Colab T4 / Kaggle 2xT4 GPU: 4-field Qwen2.5-1.5B fusion + uncensoring + LoRA
+python scripts/pretrain_gpu.py --mode fusion --family qwen2.5-1.5b --abliterate --lora-steps 40
+
+# Colab T4 / Kaggle 2xT4 GPU: From-scratch flow_omni_1b AMP + gradient-checkpointed pretraining
+python scripts/pretrain_gpu.py --mode scratch --preset flow_omni_1b --grad-checkpointing --dtype float16
+```
+
 

@@ -252,8 +252,9 @@ class FlowTokenizer:
             tid = int(entry["id"])
             if content not in vocab:
                 vocab[content] = tid
-            if entry.get("special", False):
+            if content not in special_tokens:
                 special_tokens.append(content)
+            if entry.get("special", False):
                 control_tokens.add(content)
 
         raw_merges = model_data.get("merges", [])
@@ -268,7 +269,9 @@ class FlowTokenizer:
 
         pre_tok = payload.get("pre_tokenizer") or {}
         pre_json_str = json.dumps(pre_tok)
-        single_digit_split = '"individual_digits": true' in pre_json_str
+        has_qwen_digit_regex = "\\\\p{N}" in pre_json_str or "\\p{N}" in pre_json_str
+        has_individual_digits = '"individual_digits": true' in pre_json_str
+        single_digit_split = has_individual_digits or has_qwen_digit_regex
 
         bos_token: str | None = None
         eos_token: str | None = None
@@ -307,7 +310,7 @@ class FlowTokenizer:
 
         resolved_pre = tokenizer_pre
         if resolved_pre is None:
-            if "<|im_start|>" in vocab and single_digit_split:
+            if "<|im_start|>" in vocab and has_individual_digits:
                 resolved_pre = "smollm"
             elif single_digit_split:
                 resolved_pre = "qwen2"
