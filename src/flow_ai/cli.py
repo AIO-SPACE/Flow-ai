@@ -20,15 +20,22 @@ from flow_ai.model.config import (
     flow_omni_1b,
     flow_omni_cpu,
     flow_tiny_dev,
+    flow_transfusion_cpu,
+    flow_transfusion_mobile,
+    flow_transfusion_pro,
 )
 from flow_ai.model.gguf import export_to_gguf, load_gguf_metadata
+from flow_ai.model.mobile_export import export_transfusion_mobile
 from flow_ai.model.omni import FlowOmniModel
 from flow_ai.model.quantize import near_lossless_quantize, quantize_model
 from flow_ai.model.transformer import FlowTransformer
+from flow_ai.model.transfusion import FlowTransfusionModel
 from flow_ai.training.tokenizer import FlowTokenizer
 
 
 def _load_flow_checkpoint(ckpt_dir: Path) -> Any:
+    if (ckpt_dir / "transfusion_meta.json").is_file():
+        return FlowTransfusionModel.load_checkpoint(ckpt_dir)
     if (ckpt_dir / "omni_meta.json").is_file():
         return FlowOmniModel.load_checkpoint(ckpt_dir)
     return FlowTransformer.load_checkpoint(ckpt_dir)
@@ -42,6 +49,9 @@ def cmd_info() -> int:
         "flow-mini-350m": flow_mini_350m(49152),
         "flow-omni-cpu": flow_omni_cpu(2048),
         "flow-omni-1b": flow_omni_1b(49152),
+        "flow-transfusion-cpu": flow_transfusion_cpu(2048),
+        "flow-transfusion-mobile": flow_transfusion_mobile(32768),
+        "flow-transfusion-pro": flow_transfusion_pro(49152),
     }
     rows = []
     for name, cfg in presets.items():
@@ -105,24 +115,28 @@ def cmd_info() -> int:
                 }
                 for level in ("low", "medium", "high")
             }
-            rows.append(
-                {
-                    "preset": name,
-                    "d_model": cfg.d_model,
-                    "unique_layers": cfg.n_layers,
-                    "effective_depth": cfg.effective_depth,
-                    "moe_layers": n_moe,
-                    "mtp_steps": cfg.mtp_steps,
-                    "vision_enabled": cfg.vision_enabled,
-                    "audio_enabled": cfg.audio_enabled,
-                    "dynamic_scaling": cfg.enable_dynamic_scaling,
-                    "total_params": total,
-                    "active_params_per_token": _active_params(None),
-                    "effort_profiles": effort_profiles,
-                    "approx_q8_near_lossless_mb": round((total * 1.06) / (1024 * 1024), 2),
-                    "approx_int4_mb": round((total * 0.5) / (1024 * 1024), 2),
-                }
-            )
+            row_info: dict[str, Any] = {
+                "preset": name,
+                "d_model": cfg.d_model,
+                "unique_layers": cfg.n_layers,
+                "effective_depth": cfg.effective_depth,
+                "moe_layers": n_moe,
+                "mtp_steps": cfg.mtp_steps,
+                "vision_enabled": cfg.vision_enabled,
+                "audio_enabled": cfg.audio_enabled,
+                "transfusion_enabled": cfg.transfusion_enabled,
+                "dynamic_scaling": cfg.enable_dynamic_scaling,
+                "total_params": total,
+                "active_params_per_token": _active_params(None),
+                "effort_profiles": effort_profiles,
+                "approx_q8_near_lossless_mb": round((total * 1.06) / (1024 * 1024), 2),
+                "approx_int4_mb": round((total * 0.5) / (1024 * 1024), 2),
+            }
+            if cfg.transfusion_enabled:
+                row_info["image_gen_size"] = cfg.image_gen_size
+                row_info["latent_channels"] = cfg.latent_channels
+                row_info["vae_downsample_factor"] = cfg.vae_downsample_factor
+            rows.append(row_info)
     print(json.dumps(rows, indent=2))
     return 0
 
@@ -325,6 +339,90 @@ def cmd_solve(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_imagine(args: argparse.Namespace) -> int:
+    ckpt_dir = Path(args.checkpoint)
+    model = FlowTransfusionModel.load_checkpoint(ckpt_dir).eval()
+    tok = FlowTokenizer.load(ckpt_dir / "tokenizer.json")
+    img = model.generate_image(
+        tok,
+        args.prompt,
+        reference_image=args.ref,
+        steps=args.steps,
+        guidance_scale=args.guidance,
+        effort=args.effort,
+        seed=args.seed,
+    )
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path)
+    print(json.dumps({"output": str(out_path), "size": list(img.size), "effort": args.effort}, indent=2))
+    return 0
+
+
+def cmd_edit_image(args: argparse.Namespace) -> int:
+    ckpt_dir = Path(args.checkpoint)
+    model = FlowTransfusionModel.load_checkpoint(ckpt_dir).eval()
+    tok = FlowTokenizer.load(ckpt_dir / "tokenizer.json")
+    img = model.edit_image(
+        tok,
+        source_image=args.image,
+        prompt=args.prompt,
+        mask=args.mask,
+        reference_image=args.ref,
+        steps=args.steps,
+        guidance_scale=args.guidance,
+        strength=args.strength,
+        effort=args.effort,
+        seed=args.seed,
+    )
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path)
+    print(json.dumps({"output": str(out_path), "size": list(img.size), "effort": args.effort}, indent=2))
+    return 0
+
+
+def cmd_analyze_image(args: argparse.Namespace) -> int:
+    ckpt_dir = Path(args.checkpoint)
+    model = _load_flow_checkpoint(ckpt_dir).eval()
+    tok = FlowTokenizer.load(ckpt_dir / "tokenizer.json")
+    if isinstance(model, FlowTransfusionModel):
+        answer = model.analyze_image(
+            tok,
+            args.image,
+            prompt=args.prompt,
+            max_new_tokens=args.max_tokens,
+            effort=args.effort,
+        )
+    else:
+        backend = FlowModelBackend(model=model, tokenizer=tok, default_effort=args.effort)
+        answer = backend.chat(
+            [{"role": "user", "content": args.prompt}],
+            max_tokens=args.max_tokens,
+            temperature=0.0,
+            images=[args.image],
+            reasoning_effort=args.effort,
+        ).text
+    print(answer)
+    return 0
+
+
+def cmd_export_mobile(args: argparse.Namespace) -> int:
+    ckpt_dir = Path(args.checkpoint)
+    model = FlowTransfusionModel.load_checkpoint(ckpt_dir).eval()
+    tok = FlowTokenizer.load(ckpt_dir / "tokenizer.json")
+    profile = export_transfusion_mobile(
+        model,
+        tok,
+        args.output_dir,
+        export_onnx=not args.no_onnx,
+        quantize_onnx=not args.no_quant_onnx,
+        export_pt2=not args.no_pt2,
+    )
+    print(json.dumps(profile, indent=2))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="flow-ai", description="Flow-AI CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -393,6 +491,43 @@ def main(argv: Sequence[str] | None = None) -> int:
     solve_p.add_argument("--model", help="Remote model name")
     solve_p.add_argument("--api-key", default="empty", help="API key for OpenAI-compatible server")
 
+    img_p = sub.add_parser("imagine", help="Generate an image from prompt and optional reference photo")
+    img_p.add_argument("--checkpoint", required=True, help="FlowTransfusionModel checkpoint directory")
+    img_p.add_argument("-p", "--prompt", required=True, help="Text prompt describing the photo")
+    img_p.add_argument("--ref", help="Optional reference photo path")
+    img_p.add_argument("--steps", type=int, default=None, help="Flow denoising steps (default maps from effort)")
+    img_p.add_argument("--guidance", type=float, default=2.5, help="CFG guidance scale")
+    img_p.add_argument("--effort", choices=["low", "medium", "high"], default="medium")
+    img_p.add_argument("--seed", type=int, default=42)
+    img_p.add_argument("--out", default="generated.png", help="Output PNG/JPEG path")
+
+    edit_p = sub.add_parser("edit-image", help="Edit a photo using text instruction, optional mask, and optional reference")
+    edit_p.add_argument("--checkpoint", required=True, help="FlowTransfusionModel checkpoint directory")
+    edit_p.add_argument("--image", required=True, help="Source image path")
+    edit_p.add_argument("-p", "--prompt", required=True, help="Edit instruction")
+    edit_p.add_argument("--mask", help="Optional spatial mask image (white=edit, black=keep)")
+    edit_p.add_argument("--ref", help="Optional reference photo path")
+    edit_p.add_argument("--steps", type=int, default=None)
+    edit_p.add_argument("--guidance", type=float, default=2.5)
+    edit_p.add_argument("--strength", type=float, default=0.85)
+    edit_p.add_argument("--effort", choices=["low", "medium", "high"], default="medium")
+    edit_p.add_argument("--seed", type=int, default=42)
+    edit_p.add_argument("--out", default="edited.png", help="Output PNG/JPEG path")
+
+    ana_p = sub.add_parser("analyze-image", help="Analyze and describe a photo using FlowTransfusionModel or FlowOmniModel")
+    ana_p.add_argument("--checkpoint", required=True, help="FlowTransfusionModel or FlowOmniModel checkpoint directory")
+    ana_p.add_argument("--image", required=True, help="Input photo path")
+    ana_p.add_argument("-p", "--prompt", default="Analyze and describe this photograph in detail.")
+    ana_p.add_argument("-n", "--max-tokens", type=int, default=96)
+    ana_p.add_argument("--effort", choices=["low", "medium", "high"], default="medium")
+
+    mob_p = sub.add_parser("export-mobile", help="Export a FlowTransfusionModel checkpoint for phone deployment (INT8/INT4 + ONNX + .pt2)")
+    mob_p.add_argument("--checkpoint", required=True, help="FlowTransfusionModel checkpoint directory")
+    mob_p.add_argument("--output-dir", required=True, help="Destination mobile export directory")
+    mob_p.add_argument("--no-onnx", action="store_true", help="Skip ONNX export")
+    mob_p.add_argument("--no-quant-onnx", action="store_true", help="Skip dynamic INT8 ONNX quantization")
+    mob_p.add_argument("--no-pt2", action="store_true", help="Skip torch.export .pt2 / ExecuTorch export")
+
     args = parser.parse_args(argv)
     if args.command == "info":
         return cmd_info()
@@ -406,6 +541,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_run(args)
     if args.command == "solve":
         return cmd_solve(args)
+    if args.command == "imagine":
+        return cmd_imagine(args)
+    if args.command == "edit-image":
+        return cmd_edit_image(args)
+    if args.command == "analyze-image":
+        return cmd_analyze_image(args)
+    if args.command == "export-mobile":
+        return cmd_export_mobile(args)
     return 1
 
 

@@ -1,5 +1,12 @@
 """Flow-AI compact neural architecture components."""
 
+from flow_ai.model.autoencoder import (
+    AutoencoderLoss,
+    FlowAutoencoder,
+    PatchDiscriminator,
+    compute_gan_losses,
+    compute_vae_diagnostics,
+)
 from flow_ai.model.config import (
     FlowConfig,
     flow_gguf_compat,
@@ -9,6 +16,9 @@ from flow_ai.model.config import (
     flow_omni_1b,
     flow_omni_cpu,
     flow_tiny_dev,
+    flow_transfusion_cpu,
+    flow_transfusion_mobile,
+    flow_transfusion_pro,
 )
 from flow_ai.model.gguf import (
     export_to_gguf,
@@ -27,6 +37,7 @@ from flow_ai.model.layers import (
     SharedRoutedMoE,
     SwiGLU,
 )
+from flow_ai.model.mobile_export import export_transfusion_mobile
 from flow_ai.model.omni import (
     AudioSpectrogramEncoder,
     FlowOmniModel,
@@ -43,25 +54,45 @@ from flow_ai.model.quantize import (
     quantize_model,
 )
 from flow_ai.model.transformer import FlowOutput, FlowTransformer
+from flow_ai.model.transfusion import (
+    FlowTransfusionModel,
+    ImagePatchAdapter,
+    TimestepStepEmbedder,
+    build_2d_sincos_pos_embed,
+    build_transfusion_attention_mask,
+    preprocess_mask,
+    tensor_to_pil,
+)
 
 __all__ = [
     "AudioSpectrogramEncoder",
+    "AutoencoderLoss",
+    "FlowAutoencoder",
     "FlowBlock",
     "FlowConfig",
     "FlowOmniModel",
     "FlowOutput",
+    "FlowTransfusionModel",
     "FlowTransformer",
     "GroupedQueryAttention",
+    "ImagePatchAdapter",
     "KVCache",
     "MTPModule",
+    "PatchDiscriminator",
     "QuantizedLinear",
     "RMSNorm",
     "RotaryEmbedding",
     "SharedRoutedMoE",
     "SwiGLU",
+    "TimestepStepEmbedder",
     "VisionPatchEncoder",
+    "build_2d_sincos_pos_embed",
+    "build_transfusion_attention_mask",
+    "compute_gan_losses",
     "compute_log_mel_spectrogram",
+    "compute_vae_diagnostics",
     "export_to_gguf",
+    "export_transfusion_mobile",
     "find_llama_quantize",
     "flow_gguf_compat",
     "flow_micro_125m",
@@ -70,13 +101,18 @@ __all__ = [
     "flow_omni_1b",
     "flow_omni_cpu",
     "flow_tiny_dev",
+    "flow_transfusion_cpu",
+    "flow_transfusion_mobile",
+    "flow_transfusion_pro",
     "load_gguf_metadata",
     "load_wav_audio",
     "measure_quantization_fidelity",
     "model_size_bytes",
     "near_lossless_quantize",
     "preprocess_image",
+    "preprocess_mask",
     "quantize_gguf_file",
     "quantize_model",
+    "tensor_to_pil",
     "validate_gguf_export_config",
 ]

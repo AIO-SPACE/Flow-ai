@@ -76,6 +76,28 @@ flow-ai run --gguf ~/models/flow-ai-omni-text-q8_0.gguf -p "What are you?"
 flow-ai solve "Compute 347 * 289 - 1943" --gguf ~/models/flow-ai-reasoner-q8_0.gguf --effort medium --compact
 ```
 
+## Unified Transfusion Image AI (Real-Only Photos, Phone-Ready, Analyze + Reference + Edit)
+
+A **single shared `FlowTransfusionModel` backbone** + compact PixelShuffle `FlowAutoencoder` supporting:
+- **Real-Only Photo Filtering** (`PhotoAuthenticityFilter`): rejects AI-tagged metadata, flat graphics/screenshots, blurry images, and perceptual duplicates across local camera directories (`--photo-dir`, `--require-exif`) and streaming HuggingFace photography datasets (`--hf-dataset jxie/flickr8k`).
+- **2–8 Step Few-Step Phone Inference**: Rectified Flow + Shortcut self-consistency (`t, dt`) + KV-cached conditioning prefixes + INT8/INT4 quantization (`flow-transfusion-cpu`, `flow-transfusion-mobile` ~85M params, `flow-transfusion-pro` ~280M params).
+- **Mobile Export (`export-mobile`)**: Generates Flow-AI INT8/INT4 checkpoints, `vae_encoder.onnx`, `vae_decoder.onnx`, `flow_step.onnx` (plus dynamic INT8 ONNX), and `torch.export` `.pt2` / ExecuTorch `.pte` bundles.
+
+```bash
+# Train from scratch on real-only photos (CPU smoke/micro or GPU mobile/pro)
+python scripts/train_transfusion.py --preset cpu --hf-dataset jxie/flickr8k --max-photos 64 --output-dir runs/flow_transfusion_real
+
+# GPU high-resolution mobile flagship training (256x256 / 512x512)
+python scripts/train_transfusion.py --preset mobile --photo-dir /path/to/real_photos --require-exif --vae-steps 5000 --steps 20000 --amp --grad-checkpointing
+
+# Generate, reference-generate, edit, analyze, and export for phones via CLI
+flow-ai imagine --checkpoint runs/flow_transfusion_real/mobile_bundle/flow_q8 -p "Sunlit coastal cliffs" --effort medium --out gen.png
+flow-ai imagine --checkpoint runs/flow_transfusion_real/mobile_bundle/flow_q8 --ref ref.jpg -p "Same subject outdoors" --out ref_gen.png
+flow-ai edit-image --checkpoint runs/flow_transfusion_real/mobile_bundle/flow_q8 --image src.jpg --mask mask.png -p "Brighten warm daylight" --out edited.png
+flow-ai analyze-image --checkpoint runs/flow_transfusion_real/mobile_bundle/flow_q8 --image src.jpg
+flow-ai export-mobile --checkpoint runs/flow_transfusion_real/checkpoint_fp32 --output-dir runs/mobile_bundle
+```
+
 ## Multi-Domain Weight Fusion, Uncensoring & Free Cloud GPU Studio
 
 Fuse domain specialists (Chat/Reasoning + Code + Math + Uncensored) tensor-by-tensor using streaming DARE-TIES/TIES/SLERP/Task-Arithmetic, orthogonalize refusal directions cleanly (`flow_ai.training.fusion`), run LoRA SFT calibration, and export quantized GGUFs (`Q8_0` & `Q4_K_M`):

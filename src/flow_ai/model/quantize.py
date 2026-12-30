@@ -133,6 +133,9 @@ def near_lossless_quantize(
         "embed_tokens",
         "vision_encoder",
         "audio_encoder",
+        "vae",
+        "time_embed",
+        "image_adapter.out_proj",
         "norm",
     )
     q_model, stats = quantize_model(

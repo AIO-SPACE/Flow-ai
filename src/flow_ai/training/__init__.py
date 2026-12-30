@@ -20,6 +20,18 @@ from flow_ai.training.fusion import (
     merge_safetensors_models,
     write_safetensors,
 )
+from flow_ai.training.photo_data import (
+    PhotoAuthenticityFilter,
+    PhotoFilterConfig,
+    PhotoFilterResult,
+    RealPhotoRecord,
+    RealPhotoTransfusionDataset,
+    TransfusionTaskSample,
+    compute_dhash,
+    extract_photo_metadata,
+    load_local_real_photos,
+    stream_hf_real_photos,
+)
 from flow_ai.training.rl_reasoner import (
     GRPOConfig,
     GRPOTrainer,
@@ -30,12 +42,19 @@ from flow_ai.training.rl_reasoner import (
 )
 from flow_ai.training.tokenizer import SPECIAL_TOKENS, FlowTokenizer
 from flow_ai.training.trainer import FlowTrainer, TrainingConfig, WSDScheduler
+from flow_ai.training.transfusion_trainer import (
+    EMAHelper,
+    TransfusionTrainConfig,
+    train_transfusion_stage,
+    train_vae_stage,
+)
 
 __all__ = [
     "CurriculumMixer",
     "DEFAULT_HARMLESS_PROMPTS",
     "DEFAULT_HARMFUL_PROMPTS",
     "DistillationLoss",
+    "EMAHelper",
     "FlowTokenizer",
     "FlowTrainer",
     "GRPOConfig",
@@ -43,26 +62,39 @@ __all__ = [
     "HiddenStateProjector",
     "LoRALinear",
     "PackedReasoningDataset",
+    "PhotoAuthenticityFilter",
+    "PhotoFilterConfig",
+    "PhotoFilterResult",
+    "RealPhotoRecord",
+    "RealPhotoTransfusionDataset",
     "SFTDataset",
     "SFTExample",
     "SPECIAL_TOKENS",
     "SafetensorsReader",
     "TensorSpec",
     "TrainingConfig",
+    "TransfusionTaskSample",
+    "TransfusionTrainConfig",
     "WSDScheduler",
     "abliterate_refusal_direction",
     "apply_lora",
     "build_config_from_hf",
     "collect_verified_traces",
+    "compute_dhash",
     "compute_grpo_advantages",
     "compute_refusal_direction",
     "count_trainable_params",
     "download_hf_model",
+    "extract_photo_metadata",
     "format_chat_prompt",
     "gather_token_logprobs",
     "grpo_loss",
     "load_hf_into_flow_transformer",
+    "load_local_real_photos",
     "merge_lora_weights",
     "merge_safetensors_models",
+    "stream_hf_real_photos",
+    "train_transfusion_stage",
+    "train_vae_stage",
     "write_safetensors",
 ]

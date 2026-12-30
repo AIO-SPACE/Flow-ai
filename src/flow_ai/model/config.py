@@ -78,6 +78,16 @@ class FlowConfig:
     audio_n_mels: int = 64
     audio_sample_rate: int = 16000
 
+    # Unified Transfusion image generation, reference & editing configuration
+    transfusion_enabled: bool = False
+    latent_channels: int = 16
+    vae_downsample_factor: int = 8
+    vae_base_channels: int = 48
+    image_gen_size: int = 256
+    latent_patch_size: int = 2
+    shortcut_step_conditioning: bool = True
+    edit_mask_conditioning: bool = True
+
     def __post_init__(self) -> None:
         if self.explicit_head_dim is not None:
             if self.explicit_head_dim <= 0 or self.explicit_head_dim % 2 != 0:
@@ -116,6 +126,19 @@ class FlowConfig:
             )
         if self.moe_intermediate_size is None:
             self.moe_intermediate_size = max(64, self.d_ff // 2)
+        if self.vae_downsample_factor not in (2, 4, 8, 16):
+            raise ValueError(
+                f"vae_downsample_factor must be one of (2, 4, 8, 16), got {self.vae_downsample_factor}."
+            )
+        if self.latent_channels < 1 or self.latent_patch_size < 1:
+            raise ValueError("latent_channels and latent_patch_size must be >= 1.")
+        if self.transfusion_enabled:
+            stride = self.vae_downsample_factor * self.latent_patch_size
+            if self.image_gen_size % stride != 0:
+                raise ValueError(
+                    f"image_gen_size ({self.image_gen_size}) must be divisible by "
+                    f"vae_downsample_factor * latent_patch_size ({stride})."
+                )
 
     @property
     def head_dim(self) -> int:
@@ -407,5 +430,106 @@ def flow_omni_1b(vocab_size: int = 49152) -> FlowConfig:
         audio_n_mels=64,
         audio_sample_rate=16000,
     )
+
+
+def flow_transfusion_cpu(vocab_size: int = 2048) -> FlowConfig:
+    """CPU-trainable (~10M) Unified Transfusion model (analyze + generate + reference + edit)."""
+    return FlowConfig(
+        vocab_size=vocab_size,
+        d_model=256,
+        n_layers=6,
+        n_heads=8,
+        n_kv_heads=2,
+        d_ff=640,
+        max_seq_len=512,
+        rope_theta=100000.0,
+        qk_norm=True,
+        tie_word_embeddings=True,
+        sliding_window=None,
+        loop_count=2,
+        loop_start_layer=1,
+        loop_end_layer=5,
+        max_dynamic_loops=3,
+        moe_layers=(),
+        mtp_steps=0,
+        enable_dynamic_scaling=True,
+        transfusion_enabled=True,
+        latent_channels=8,
+        vae_downsample_factor=4,
+        vae_base_channels=32,
+        image_gen_size=64,
+        latent_patch_size=2,
+        shortcut_step_conditioning=True,
+        edit_mask_conditioning=True,
+    )
+
+
+def flow_transfusion_mobile(vocab_size: int = 32768) -> FlowConfig:
+    """Phone-ready (~85M total params, <95MB INT8) Unified Transfusion image + text model."""
+    return FlowConfig(
+        vocab_size=vocab_size,
+        d_model=640,
+        n_layers=14,
+        n_heads=10,
+        n_kv_heads=2,
+        d_ff=1664,
+        max_seq_len=2048,
+        rope_theta=100000.0,
+        qk_norm=True,
+        tie_word_embeddings=True,
+        sliding_window=None,
+        loop_count=2,
+        loop_start_layer=3,
+        loop_end_layer=11,
+        max_dynamic_loops=3,
+        moe_layers=(),
+        mtp_steps=1,
+        enable_dynamic_scaling=True,
+        transfusion_enabled=True,
+        latent_channels=16,
+        vae_downsample_factor=8,
+        vae_base_channels=48,
+        image_gen_size=256,
+        latent_patch_size=2,
+        shortcut_step_conditioning=True,
+        edit_mask_conditioning=True,
+    )
+
+
+def flow_transfusion_pro(vocab_size: int = 49152) -> FlowConfig:
+    """High-realism mobile flagship (~280M params, ~160MB INT4 / ~295MB INT8) Transfusion model."""
+    return FlowConfig(
+        vocab_size=vocab_size,
+        d_model=896,
+        n_layers=20,
+        n_heads=14,
+        n_kv_heads=2,
+        d_ff=2432,
+        max_seq_len=4096,
+        rope_theta=500000.0,
+        qk_norm=True,
+        tie_word_embeddings=True,
+        sliding_window=None,
+        loop_count=2,
+        loop_start_layer=4,
+        loop_end_layer=16,
+        max_dynamic_loops=3,
+        moe_layers=(4, 8, 12, 16),
+        n_routed_experts=4,
+        n_shared_experts=1,
+        n_activated_experts=2,
+        moe_intermediate_size=1280,
+        mtp_steps=1,
+        enable_dynamic_scaling=True,
+        transfusion_enabled=True,
+        latent_channels=16,
+        vae_downsample_factor=8,
+        vae_base_channels=64,
+        image_gen_size=512,
+        latent_patch_size=2,
+        shortcut_step_conditioning=True,
+        edit_mask_conditioning=True,
+    )
+
 
 

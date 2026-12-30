@@ -208,6 +208,7 @@ class FlowTransformer(nn.Module):
         return_hidden_states: bool = False,
         inputs_embeds: torch.Tensor | None = None,
         effort: str | None = None,
+        attn_mask: torch.Tensor | None = None,
     ) -> FlowOutput:
         if start_pos is None:
             start_pos = kv_cache.seq_len if kv_cache is not None else 0
@@ -236,15 +237,19 @@ class FlowTransformer(nn.Module):
         prev_loop_step: int | None = None
         prev_loop_hidden: torch.Tensor | None = None
         loop_deltas: list[float] = []
+        is_exporting = torch.jit.is_tracing() or (
+            hasattr(torch, "compiler") and torch.compiler.is_compiling()
+        )
         for exec_idx, (layer_idx, loop_step) in enumerate(schedule):
             if loop_step is not None and loop_step != prev_loop_step and layer_idx == self.config.loop_start_layer:
-                if prev_loop_hidden is not None:
+                if prev_loop_hidden is not None and not is_exporting:
                     delta = float(
                         (h.detach() - prev_loop_hidden).float().norm()
                         / (h.detach().float().norm() + 1e-6)
                     )
                     loop_deltas.append(delta)
-                prev_loop_hidden = h.detach()
+                if not is_exporting:
+                    prev_loop_hidden = h.detach()
                 if self.loop_step_embeds is not None:
                     embed_idx = loop_step % self.loop_step_embeds.shape[0]
                     h = h + self.loop_step_embeds[embed_idx]
@@ -260,13 +265,14 @@ class FlowTransformer(nn.Module):
                     h = h.detach().requires_grad_(True)
                 block = self.layers[layer_idx]
                 h, aux_loss = torch_checkpoint(
-                    lambda x, _b=block, _am=attention_mask, _cs=exec_idx, _sp=start_pos, _tk=top_k_override: _b(
+                    lambda x, _b=block, _am=attention_mask, _am2=attn_mask, _cs=exec_idx, _sp=start_pos, _tk=top_k_override: _b(
                         x,
                         attention_mask=_am,
                         kv_cache=None,
                         cache_slot=_cs,
                         start_pos=_sp,
                         top_k_override=_tk,
+                        attn_mask=_am2,
                     ),
                     h,
                     use_reentrant=False,
@@ -279,12 +285,13 @@ class FlowTransformer(nn.Module):
                     cache_slot=exec_idx,
                     start_pos=start_pos,
                     top_k_override=top_k_override,
+                    attn_mask=attn_mask,
                 )
             total_aux_loss = total_aux_loss + aux_loss
             if collected_hidden is not None:
                 collected_hidden.append(h)
 
-        if prev_loop_hidden is not None:
+        if prev_loop_hidden is not None and not is_exporting:
             delta = float(
                 (h.detach() - prev_loop_hidden).float().norm()
                 / (h.detach().float().norm() + 1e-6)

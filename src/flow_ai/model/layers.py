@@ -198,6 +198,7 @@ class GroupedQueryAttention(nn.Module):
         kv_cache: KVCache | None = None,
         cache_slot: int | None = None,
         start_pos: int = 0,
+        attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
 
@@ -222,11 +223,12 @@ class GroupedQueryAttention(nn.Module):
         else:
             k_rep, v_rep = k, v
 
-        # Build causal + optional sliding-window + optional padding mask
+        # Build causal + optional sliding-window + optional padding + optional Transfusion mask
         need_explicit_attn = (
             self.softcap is not None
             or self.sliding_window is not None
             or attention_mask is not None
+            or attn_mask is not None
         )
 
         if not need_explicit_attn and start_pos == 0:
@@ -242,14 +244,21 @@ class GroupedQueryAttention(nn.Module):
             if self.softcap is not None:
                 scores = self.softcap * torch.tanh(scores / self.softcap)
 
-            q_pos = torch.arange(start_pos, start_pos + seq_len, device=x.device).unsqueeze(1)
-            k_pos = torch.arange(total_k_len, device=x.device).unsqueeze(0)
-            allowed = k_pos <= q_pos
-            if self.sliding_window is not None:
-                allowed = allowed & (q_pos - k_pos < self.sliding_window)
-
             neg_inf = torch.finfo(scores.dtype).min
-            scores = scores.masked_fill(~allowed.unsqueeze(0).unsqueeze(0), neg_inf)
+            if attn_mask is not None:
+                mask_4d = attn_mask
+                if mask_4d.ndim == 2:
+                    mask_4d = mask_4d.unsqueeze(0).unsqueeze(0)
+                elif mask_4d.ndim == 3:
+                    mask_4d = mask_4d.unsqueeze(1)
+                scores = scores.masked_fill(~mask_4d.bool(), neg_inf)
+            else:
+                q_pos = torch.arange(start_pos, start_pos + seq_len, device=x.device).unsqueeze(1)
+                k_pos = torch.arange(total_k_len, device=x.device).unsqueeze(0)
+                allowed = k_pos <= q_pos
+                if self.sliding_window is not None:
+                    allowed = allowed & (q_pos - k_pos < self.sliding_window)
+                scores = scores.masked_fill(~allowed.unsqueeze(0).unsqueeze(0), neg_inf)
 
             if attention_mask is not None:
                 # attention_mask: (B, total_k_len) with 1=valid, 0=pad
@@ -376,6 +385,7 @@ class FlowBlock(nn.Module):
         cache_slot: int | None = None,
         start_pos: int = 0,
         top_k_override: int | None = None,
+        attn_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         h = x + self.attn(
             self.attn_norm(x),
@@ -383,6 +393,7 @@ class FlowBlock(nn.Module):
             kv_cache=kv_cache,
             cache_slot=cache_slot,
             start_pos=start_pos,
+            attn_mask=attn_mask,
         )
         ffn_in = self.ffn_norm(h)
         if self.is_moe:

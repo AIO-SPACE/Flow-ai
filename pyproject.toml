@@ -19,10 +19,21 @@ dependencies = [
 gguf = [
     "gguf>=0.10.0",
 ]
+mobile = [
+    "onnx>=1.16.0",
+    "onnxruntime>=1.18.0",
+    "onnxscript>=0.1.0",
+]
+vision = [
+    "datasets>=2.20.0",
+    "huggingface_hub>=0.24.0",
+]
 dev = [
     "pytest>=8.0.0",
     "ruff>=0.4.0",
     "gguf>=0.10.0",
+    "onnx>=1.16.0",
+    "onnxruntime>=1.18.0",
 ]
 
 [project.scripts]
