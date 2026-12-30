@@ -228,3 +228,48 @@ def test_gguf_backend_end_to_end_agent_and_cli_run(tmp_path: Path, capsys: pytes
     assert rc == 0
     captured = capsys.readouterr()
     assert isinstance(captured.out, str)
+
+
+def test_flow_chat_template_gguf_roundtrip(tmp_path: Path) -> None:
+    from flow_ai.training import SFTDataset, SFTExample
+
+    chat_tmpl = (
+        "{% for m in messages %}"
+        "{{ '<|' + m['role'] + '|>\n' + m['content'] + '<|eos|>\n' }}"
+        "{% endfor %}"
+        "{% if add_generation_prompt %}{{ '<|assistant|>' }}{% endif %}"
+    )
+    tok = FlowTokenizer.train(
+        ["Hello! How are you doing? Compute 12 + 34 = 46"] * 6,
+        vocab_size=340,
+        min_frequency=2,
+        chat_template=chat_tmpl,
+    )
+    vocab_size = ((tok.vocab_size + 31) // 32) * 32
+    cfg = flow_gguf_compat(
+        vocab_size=vocab_size,
+        d_model=64,
+        n_layers=2,
+        n_heads=4,
+        n_kv_heads=2,
+        d_ff=128,
+        max_seq_len=512,
+        qk_norm=True,
+        tie_word_embeddings=True,
+    )
+    torch.manual_seed(0)
+    model = FlowTransformer(cfg).eval()
+
+    ds = SFTDataset([SFTExample(prompt="<|user|>\nHi<|eos|>\n<|assistant|>", response="Hello")], tok, max_seq_len=32)
+    x, y = ds[0]
+    out = model(x.unsqueeze(0), targets=y.unsqueeze(0))
+    assert out.ce_loss is not None and torch.isfinite(out.ce_loss)
+    assert torch.isfinite(out.logits).all()
+
+    gguf_out = tmp_path / "flow_chat_export.gguf"
+    export_to_gguf(model, tok, gguf_out, quantize="q8_0")
+    meta = load_gguf_metadata(gguf_out)["metadata"]
+    assert meta["general.architecture"] == "qwen3"
+    assert meta["qwen3.context_length"] == 512
+    assert meta["tokenizer.chat_template"] == chat_tmpl
+    assert meta["tokenizer.ggml.unk_token_id"] == tok.unk_id

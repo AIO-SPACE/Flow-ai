@@ -27,6 +27,8 @@ class FlowOutput:
     hidden_states: torch.Tensor | None = None
     all_hidden_states: tuple[torch.Tensor, ...] | None = None
     kv_cache: KVCache | None = None
+    resolved_effort: str | None = None
+    loop_deltas: tuple[float, ...] = ()
 
 
 class FlowTransformer(nn.Module):
@@ -97,8 +99,13 @@ class FlowTransformer(nn.Module):
                     block.ffn.down_proj.weight, mean=0.0, std=self.config.initializer_range * scale
                 )
 
-    def allocate_kv_cache(self) -> KVCache:
-        return KVCache(n_layers=self.config.effective_depth)
+    def allocate_kv_cache(self, effort: str | None = None) -> KVCache:
+        depth = (
+            self.config.effective_depth_for(effort)
+            if effort is not None
+            else self.config.effective_depth
+        )
+        return KVCache(n_layers=depth)
 
     def _project_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         logits = self.lm_head(hidden)
@@ -107,23 +114,85 @@ class FlowTransformer(nn.Module):
             logits = cap * torch.tanh(logits / cap)
         return logits
 
-    def _execution_schedule(self) -> list[tuple[int, int | None]]:
+    def resolve_effort(
+        self,
+        effort: str | None,
+        input_ids: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> str | None:
+        if effort is None:
+            return None
+        normalized = effort.strip().lower()
+        if normalized in ("low", "medium", "high"):
+            return normalized
+        if normalized == "auto":
+            seq_len = 0
+            if input_ids is not None:
+                seq_len = int(input_ids.shape[1])
+            elif inputs_embeds is not None:
+                seq_len = int(inputs_embeds.shape[1])
+            if inputs_embeds is not None or seq_len >= 64:
+                return "high"
+            if seq_len >= 16:
+                return "medium"
+            return "low"
+        raise ValueError(
+            f"Unsupported effort level {effort!r}; expected 'low', 'medium', 'high', or 'auto'."
+        )
+
+    @torch.no_grad()
+    def resolve_auto_effort_with_probe(
+        self,
+        effort: str | None,
+        input_ids: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> str | None:
+        """Resolve 'auto' effort using prompt complexity and a fast low-depth uncertainty probe."""
+        if effort is None:
+            return None
+        normalized = effort.strip().lower()
+        if normalized != "auto":
+            return self.resolve_effort(normalized, input_ids=input_ids, inputs_embeds=inputs_embeds)
+
+        base_guess = self.resolve_effort("auto", input_ids=input_ids, inputs_embeds=inputs_embeds)
+        if base_guess == "high":
+            return "high"
+
+        probe_out = self.forward(
+            input_ids=input_ids,
+            inputs_embeds=inputs_embeds,
+            effort="low",
+        )
+        probs = F.softmax(probe_out.logits[:, -1, :].float(), dim=-1)
+        top1_prob = float(probs.max(dim=-1).values.mean().item())
+        if top1_prob < 0.45:
+            return "high"
+        if top1_prob < 0.72:
+            return "medium"
+        return base_guess
+
+    def _execution_schedule(self, effort: str | None = None) -> list[tuple[int, int | None]]:
         """Return list of (layer_idx, loop_step_idx_or_None) for each execution step."""
         start = self.config.loop_start_layer
         end = self.config.loop_end_layer or self.config.n_layers
+        loop_count = (
+            self.config.resolve_effort_loops(effort)
+            if effort is not None
+            else self.config.loop_count
+        )
         schedule: list[tuple[int, int | None]] = []
         for idx in range(start):
             schedule.append((idx, None))
-        for step in range(self.config.loop_count):
+        for step in range(loop_count):
             for idx in range(start, end):
-                schedule.append((idx, step if self.config.loop_count > 1 else None))
+                schedule.append((idx, step if loop_count > 1 else None))
         for idx in range(end, self.config.n_layers):
             schedule.append((idx, None))
         return schedule
 
     def forward(
         self,
-        input_ids: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         kv_cache: KVCache | None = None,
         start_pos: int | None = None,
@@ -131,24 +200,48 @@ class FlowTransformer(nn.Module):
         ignore_index: int = -100,
         mtp_weight: float = 0.3,
         return_hidden_states: bool = False,
+        inputs_embeds: torch.Tensor | None = None,
+        effort: str | None = None,
     ) -> FlowOutput:
         if start_pos is None:
             start_pos = kv_cache.seq_len if kv_cache is not None else 0
 
-        h = self.emb_dropout(self.embed_tokens(input_ids))
+        if inputs_embeds is not None:
+            h = self.emb_dropout(inputs_embeds)
+        elif input_ids is not None:
+            h = self.emb_dropout(self.embed_tokens(input_ids))
+        else:
+            raise ValueError("Either input_ids or inputs_embeds must be provided.")
+
         total_aux_loss = h.new_zeros((), dtype=torch.float32)
         collected_hidden: list[torch.Tensor] | None = [] if return_hidden_states else None
 
-        schedule = self._execution_schedule()
+        resolved_effort = self.resolve_effort(
+            effort,
+            input_ids=input_ids,
+            inputs_embeds=inputs_embeds,
+        )
+        schedule = self._execution_schedule(effort=resolved_effort)
+        top_k_override = (
+            self.config.resolve_effort_experts(resolved_effort)
+            if resolved_effort is not None
+            else None
+        )
         prev_loop_step: int | None = None
+        prev_loop_hidden: torch.Tensor | None = None
+        loop_deltas: list[float] = []
         for exec_idx, (layer_idx, loop_step) in enumerate(schedule):
-            if (
-                loop_step is not None
-                and loop_step != prev_loop_step
-                and self.loop_step_embeds is not None
-                and layer_idx == self.config.loop_start_layer
-            ):
-                h = h + self.loop_step_embeds[loop_step]
+            if loop_step is not None and loop_step != prev_loop_step and layer_idx == self.config.loop_start_layer:
+                if prev_loop_hidden is not None:
+                    delta = float(
+                        (h.detach() - prev_loop_hidden).float().norm()
+                        / (h.detach().float().norm() + 1e-6)
+                    )
+                    loop_deltas.append(delta)
+                prev_loop_hidden = h.detach()
+                if self.loop_step_embeds is not None:
+                    embed_idx = loop_step % self.loop_step_embeds.shape[0]
+                    h = h + self.loop_step_embeds[embed_idx]
             prev_loop_step = loop_step
 
             h, aux_loss = self.layers[layer_idx](
@@ -157,10 +250,18 @@ class FlowTransformer(nn.Module):
                 kv_cache=kv_cache,
                 cache_slot=exec_idx,
                 start_pos=start_pos,
+                top_k_override=top_k_override,
             )
             total_aux_loss = total_aux_loss + aux_loss
             if collected_hidden is not None:
                 collected_hidden.append(h)
+
+        if prev_loop_hidden is not None:
+            delta = float(
+                (h.detach() - prev_loop_hidden).float().norm()
+                / (h.detach().float().norm() + 1e-6)
+            )
+            loop_deltas.append(delta)
 
         final_hidden = self.norm(h)
         logits = self._project_logits(final_hidden)
@@ -232,6 +333,8 @@ class FlowTransformer(nn.Module):
             hidden_states=final_hidden,
             all_hidden_states=tuple(collected_hidden) if collected_hidden is not None else None,
             kv_cache=kv_cache,
+            resolved_effort=resolved_effort,
+            loop_deltas=tuple(loop_deltas),
         )
 
     @staticmethod
@@ -299,14 +402,21 @@ class FlowTransformer(nn.Module):
         repetition_penalty: float = 1.0,
         eos_token_id: int | None = None,
         return_logprobs: bool = False,
+        effort: str | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Autoregressive KV-cached decoding."""
+        """Autoregressive KV-cached decoding with optional dynamic effort scaling."""
         was_training = self.training
         self.eval()
         try:
             bsz = input_ids.shape[0]
-            kv_cache = self.allocate_kv_cache()
-            out = self.forward(input_ids, kv_cache=kv_cache, start_pos=0)
+            resolved_effort = self.resolve_auto_effort_with_probe(effort, input_ids=input_ids)
+            kv_cache = self.allocate_kv_cache(effort=resolved_effort)
+            out = self.forward(
+                input_ids,
+                kv_cache=kv_cache,
+                start_pos=0,
+                effort=resolved_effort,
+            )
             generated = input_ids.clone()
             token_logprobs: list[torch.Tensor] = []
             finished = torch.zeros(bsz, dtype=torch.bool, device=input_ids.device)
@@ -339,7 +449,12 @@ class FlowTransformer(nn.Module):
                 cur_pos = kv_cache.seq_len
                 if cur_pos >= self.config.max_seq_len:
                     break
-                step_out = self.forward(next_tok, kv_cache=kv_cache, start_pos=cur_pos)
+                step_out = self.forward(
+                    next_tok,
+                    kv_cache=kv_cache,
+                    start_pos=cur_pos,
+                    effort=resolved_effort,
+                )
                 next_logits = step_out.logits[:, -1, :]
 
             if return_logprobs:
@@ -359,6 +474,7 @@ class FlowTransformer(nn.Module):
         input_ids: torch.Tensor,
         max_new_tokens: int = 64,
         eos_token_id: int | None = None,
+        effort: str | None = None,
     ) -> tuple[torch.Tensor, dict[str, int]]:
         """Greedy self-speculative decoding using built-in MTP draft heads (batch=1)."""
         if input_ids.shape[0] != 1:
@@ -369,6 +485,7 @@ class FlowTransformer(nn.Module):
                 max_new_tokens=max_new_tokens,
                 temperature=0.0,
                 eos_token_id=eos_token_id,
+                effort=effort,
             )
             assert isinstance(out_ids, torch.Tensor)
             return out_ids, {"draft_tokens": 0, "accepted_tokens": 0}
@@ -376,8 +493,14 @@ class FlowTransformer(nn.Module):
         was_training = self.training
         self.eval()
         try:
-            kv_cache = self.allocate_kv_cache()
-            out = self.forward(input_ids, kv_cache=kv_cache, start_pos=0)
+            resolved_effort = self.resolve_auto_effort_with_probe(effort, input_ids=input_ids)
+            kv_cache = self.allocate_kv_cache(effort=resolved_effort)
+            out = self.forward(
+                input_ids,
+                kv_cache=kv_cache,
+                start_pos=0,
+                effort=resolved_effort,
+            )
             generated = input_ids.clone()
             last_hidden = out.hidden_states[:, -1:, :]
             next_tok = torch.argmax(out.logits[:, -1, :], dim=-1, keepdim=True)
@@ -410,7 +533,10 @@ class FlowTransformer(nn.Module):
                 verify_input = torch.cat([next_tok, *draft_tokens], dim=1)
                 base_cache_len = kv_cache.seq_len
                 verify_out = self.forward(
-                    verify_input, kv_cache=kv_cache, start_pos=base_cache_len
+                    verify_input,
+                    kv_cache=kv_cache,
+                    start_pos=base_cache_len,
+                    effort=resolved_effort,
                 )
 
                 accepted = 0
@@ -452,12 +578,26 @@ class FlowTransformer(nn.Module):
         finally:
             self.train(was_training)
 
+    @staticmethod
+    def _logical_param_count(module: nn.Module) -> int:
+        seen: set[int] = set()
+        total = 0
+        for p in module.parameters():
+            pid = id(p)
+            if pid not in seen:
+                seen.add(pid)
+                total += p.numel()
+        for sub in module.modules():
+            if hasattr(sub, "qweight") and hasattr(sub, "in_features") and hasattr(sub, "out_features"):
+                total += int(sub.in_features) * int(sub.out_features)
+        return total
+
     def count_parameters(self) -> dict[str, Any]:
         """Compute exact total, non-embedding, and active-per-token parameter counts."""
-        total = sum(p.numel() for p in self.parameters())
+        total = self._logical_param_count(self)
         emb = self.embed_tokens.weight.numel()
         if not self.config.tie_word_embeddings:
-            emb += self.lm_head.weight.numel()
+            emb += self._logical_param_count(self.lm_head)
         non_emb = total - emb
 
         # Compute inactive routed expert params per token
@@ -466,10 +606,10 @@ class FlowTransformer(nn.Module):
             if isinstance(block.ffn, SharedRoutedMoE):
                 n_inactive = max(0, block.ffn.n_routed_experts - block.ffn.n_activated)
                 if n_inactive > 0 and len(block.ffn.experts) > 0:
-                    expert_params = sum(p.numel() for p in block.ffn.experts[0].parameters())
+                    expert_params = self._logical_param_count(block.ffn.experts[0])
                     inactive_routed += n_inactive * expert_params
 
-        mtp_params = sum(p.numel() for p in self.mtp_modules.parameters())
+        mtp_params = self._logical_param_count(self.mtp_modules)
         active_inference = total - inactive_routed - mtp_params
 
         return {
@@ -483,6 +623,62 @@ class FlowTransformer(nn.Module):
             "effective_param_multiplier": round(
                 self.config.effective_depth / max(1, self.config.n_layers), 2
             ),
+        }
+
+    def estimate_active_params(self, effort: str | None = "medium") -> dict[str, Any]:
+        """Estimate unique and unrolled active compute parameters for a given effort level."""
+        resolved = self.resolve_effort(effort) if effort is not None else None
+        schedule = self._execution_schedule(effort=resolved)
+        loop_count = (
+            self.config.resolve_effort_loops(resolved)
+            if resolved is not None
+            else self.config.loop_count
+        )
+        top_k_override = (
+            self.config.resolve_effort_experts(resolved)
+            if resolved is not None
+            else None
+        )
+
+        total = self._logical_param_count(self)
+        emb = self.embed_tokens.weight.numel()
+        if not self.config.tie_word_embeddings:
+            emb += self._logical_param_count(self.lm_head)
+        norm_params = self._logical_param_count(self.norm)
+
+        inactive_routed = 0
+        per_layer_active: list[int] = []
+        active_top_k = self.config.n_activated_experts if self.config.moe_layers else 0
+        for block in self.layers:
+            block_total = self._logical_param_count(block)
+            block_inactive = 0
+            if isinstance(block.ffn, SharedRoutedMoE):
+                used_k = (
+                    min(block.ffn.n_routed_experts, top_k_override)
+                    if top_k_override is not None
+                    else block.ffn.n_activated
+                )
+                active_top_k = used_k
+                n_inactive = max(0, block.ffn.n_routed_experts - used_k)
+                if n_inactive > 0 and len(block.ffn.experts) > 0:
+                    expert_params = self._logical_param_count(block.ffn.experts[0])
+                    block_inactive = n_inactive * expert_params
+            inactive_routed += block_inactive
+            per_layer_active.append(block_total - block_inactive)
+
+        mtp_params = self._logical_param_count(self.mtp_modules)
+        unique_active = total - inactive_routed - mtp_params
+        unrolled_layer_compute = sum(per_layer_active[layer_idx] for layer_idx, _ in schedule)
+        effective_compute = emb + norm_params + unrolled_layer_compute
+
+        return {
+            "effort": resolved or "default",
+            "loop_count": loop_count,
+            "effective_depth": len(schedule),
+            "top_k_experts": active_top_k,
+            "total_params": total,
+            "unique_active_params": unique_active,
+            "effective_compute_params": effective_compute,
         }
 
     def save_checkpoint(self, directory: str | Path, extra_state: dict[str, Any] | None = None) -> Path:

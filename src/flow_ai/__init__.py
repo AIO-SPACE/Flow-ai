@@ -1,6 +1,7 @@
 """Flow-AI: High capability per parameter."""
 
 from flow_ai.harness import (
+    FLOW_UNCENSORED_SYSTEM_PROMPT,
     AdaptiveComputeController,
     AgentConfig,
     AgentResult,
@@ -9,6 +10,8 @@ from flow_ai.harness import (
     ConstraintVerifier,
     FlowAgent,
     FlowModelBackend,
+    FlowReasoningEngine,
+    FlowReasoningTrace,
     GGUFBackend,
     HybridMemoryStore,
     MathVerifier,
@@ -18,13 +21,21 @@ from flow_ai.harness import (
     SymbolicSolverTool,
     ToolRegistry,
     VerifierSuite,
+    parse_flow_reasoning,
 )
 from flow_ai.model import (
+    AudioSpectrogramEncoder,
     FlowConfig,
+    FlowOmniModel,
     FlowTransformer,
+    VisionPatchEncoder,
     export_to_gguf,
     flow_gguf_compat,
+    flow_omni_1b,
+    flow_omni_cpu,
     load_gguf_metadata,
+    measure_quantization_fidelity,
+    near_lossless_quantize,
     quantize_model,
 )
 from flow_ai.training import (
@@ -39,9 +50,11 @@ from flow_ai.training import (
 __version__ = "0.2.0"
 
 __all__ = [
+    "FLOW_UNCENSORED_SYSTEM_PROMPT",
     "AdaptiveComputeController",
     "AgentConfig",
     "AgentResult",
+    "AudioSpectrogramEncoder",
     "CalculatorTool",
     "CodeTestVerifier",
     "ConstraintVerifier",
@@ -49,6 +62,9 @@ __all__ = [
     "FlowAgent",
     "FlowConfig",
     "FlowModelBackend",
+    "FlowOmniModel",
+    "FlowReasoningEngine",
+    "FlowReasoningTrace",
     "FlowTokenizer",
     "FlowTrainer",
     "FlowTransformer",
@@ -64,9 +80,15 @@ __all__ = [
     "ToolRegistry",
     "TrainingConfig",
     "VerifierSuite",
+    "VisionPatchEncoder",
     "__version__",
     "export_to_gguf",
     "flow_gguf_compat",
+    "flow_omni_1b",
+    "flow_omni_cpu",
     "load_gguf_metadata",
+    "measure_quantization_fidelity",
+    "near_lossless_quantize",
+    "parse_flow_reasoning",
     "quantize_model",
 ]

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import struct
+import subprocess
+import tempfile
 from enum import IntEnum
 from pathlib import Path
 from typing import Any, Literal
@@ -21,7 +25,7 @@ Q8_0_BLOCK_SIZE = 32
 
 DEFAULT_FLOW_CHAT_TEMPLATE = (
     "{%- for message in messages -%}"
-    "<|{{ message['role'] }}|>\n{{ message['content'] }}"
+    "<|{{ message['role'] }}|>\n{{ message['content'] }}<|eos|>"
     "{%- if not loop.last %}\n{% endif -%}"
     "{%- endfor -%}"
     "{%- if add_generation_prompt %}\n<|assistant|>{% endif -%}"
@@ -245,22 +249,105 @@ def _encode_tensor(
     return f32.shape, GGMLType.F16, raw
 
 
+def find_llama_quantize(explicit_path: str | Path | None = None) -> Path | None:
+    """Locate ``llama-quantize`` executable for K-quant formats (Q4_K_M, Q5_K_M, Q6_K)."""
+    candidates: list[Path] = []
+    if explicit_path is not None:
+        candidates.append(Path(explicit_path))
+    for env_key in ("FLOW_AI_LLAMA_QUANTIZE", "LLAMA_QUANTIZE_BIN"):
+        env_val = os.environ.get(env_key)
+        if env_val:
+            candidates.append(Path(env_val))
+    which_hit = shutil.which("llama-quantize")
+    if which_hit:
+        candidates.append(Path(which_hit))
+    local_root = Path.home() / ".local" / "llama-cpp"
+    if local_root.is_dir():
+        candidates.extend(sorted(local_root.glob("**/llama-quantize"), reverse=True))
+    candidates.extend([Path("/usr/local/bin/llama-quantize"), Path("/usr/bin/llama-quantize")])
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def quantize_gguf_file(
+    input_gguf: str | Path,
+    output_gguf: str | Path,
+    *,
+    quant_type: str = "Q4_K_M",
+    threads: int | None = None,
+    llama_quantize_bin: str | Path | None = None,
+) -> dict[str, Any]:
+    """Re-quantize an F16/F32 GGUF file using ``llama-quantize`` (e.g., Q4_K_M, Q5_K_M, Q6_K)."""
+    q_bin = find_llama_quantize(llama_quantize_bin)
+    if q_bin is None:
+        raise FileNotFoundError(
+            "Could not locate 'llama-quantize'. Install llama.cpp or export as f32/f16/q8_0."
+        )
+    in_path = Path(input_gguf).expanduser().resolve()
+    out_path = Path(output_gguf).expanduser().resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    n_threads = int(threads if threads is not None else min(4, os.cpu_count() or 4))
+    proc = subprocess.run(
+        [str(q_bin), str(in_path), str(out_path), quant_type.upper(), str(n_threads)],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"llama-quantize failed (code={proc.returncode}): {proc.stderr or proc.stdout}"
+        )
+    size_bytes = out_path.stat().st_size
+    return {
+        "output_path": str(out_path),
+        "quantize": quant_type.lower(),
+        "file_size_bytes": size_bytes,
+        "file_size_mb": round(size_bytes / (1024 * 1024), 4),
+    }
+
+
 def export_to_gguf(
     model: FlowTransformer,
     tokenizer: FlowTokenizer,
     output_path: str | Path,
     *,
-    quantize: Literal["f32", "f16", "q8_0"] = "f16",
+    quantize: str = "f16",
     model_name: str = "Flow-AI",
     arch: Literal["auto", "qwen3", "llama"] = "auto",
     drop_mtp: bool = False,
-    chat_template: str | None = DEFAULT_FLOW_CHAT_TEMPLATE,
-    add_bos_token: bool = True,
+    chat_template: str | None = None,
+    tokenizer_pre: str | None = None,
+    add_bos_token: bool | None = None,
     add_eos_token: bool = False,
 ) -> dict[str, Any]:
     """Export a GGUF-compatible ``FlowTransformer`` and ``FlowTokenizer`` to a ``.gguf`` file."""
-    if quantize not in ("f32", "f16", "q8_0"):
-        raise ValueError(f"Unsupported quantize mode: {quantize!r}. Choose 'f32', 'f16', or 'q8_0'.")
+    q_norm = quantize.lower()
+    if q_norm in ("q4_k_m", "q4_k_s", "q5_k_m", "q5_k_s", "q6_k", "q4_0"):
+        out_file = Path(output_path)
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            f16_tmp = Path(tmpdir) / "tmp_f16.gguf"
+            f16_summary = export_to_gguf(
+                model,
+                tokenizer,
+                f16_tmp,
+                quantize="f16",
+                model_name=model_name,
+                arch=arch,
+                drop_mtp=drop_mtp,
+                chat_template=chat_template,
+                tokenizer_pre=tokenizer_pre,
+                add_bos_token=add_bos_token,
+                add_eos_token=add_eos_token,
+            )
+            q_info = quantize_gguf_file(f16_tmp, out_file, quant_type=q_norm.upper())
+        return {**f16_summary, **q_info}
+
+    if q_norm not in ("f32", "f16", "q8_0"):
+        raise ValueError(
+            f"Unsupported quantize mode: {quantize!r}. Choose 'f32', 'f16', 'q8_0', or 'q4_k_m'."
+        )
 
     cfg = model.config
     target_arch = validate_gguf_export_config(cfg, arch=arch, drop_mtp=drop_mtp)
@@ -271,6 +358,9 @@ def export_to_gguf(
             f"tokenizer.vocab_size ({tokenizer.vocab_size})."
         )
 
+    control_set = getattr(tokenizer, "control_tokens", set())
+    unk_tok = getattr(tokenizer, "unk_token", "<|unk|>")
+
     # Build tokenizer metadata matching FlowTokenizer byte-level BPE
     tokens: list[str] = []
     token_types: list[int] = []
@@ -278,12 +368,12 @@ def export_to_gguf(
         if idx < tokenizer.vocab_size:
             tok = tokenizer.id_to_token.get(idx, f"<|unused_{idx}|>")
             tokens.append(tok)
-            if idx == tokenizer.unk_id:
+            if unk_tok is not None and idx == tokenizer.unk_id:
                 token_types.append(int(GGUFTokenType.UNKNOWN))
-            elif idx in (tokenizer.pad_id, tokenizer.bos_id, tokenizer.eos_id):
+            elif tok in control_set or idx in (tokenizer.pad_id, tokenizer.bos_id, tokenizer.eos_id):
                 token_types.append(int(GGUFTokenType.CONTROL))
             elif tok in tokenizer.special_set:
-                # Mark reasoning/tool tags USER_DEFINED so llama.cpp keeps them visible in text
+                # Mark custom reasoning/tool tags USER_DEFINED so llama.cpp keeps them visible
                 token_types.append(int(GGUFTokenType.USER_DEFINED))
             else:
                 token_types.append(int(GGUFTokenType.NORMAL))
@@ -292,12 +382,23 @@ def export_to_gguf(
             token_types.append(int(GGUFTokenType.UNUSED))
 
     merges = [f"{a} {b}" for a, b in tokenizer.merges]
+    resolved_pre = tokenizer_pre or getattr(tokenizer, "tokenizer_pre", "gpt-2")
+    resolved_add_bos = (
+        bool(add_bos_token)
+        if add_bos_token is not None
+        else bool(getattr(tokenizer, "add_bos_token", True))
+    )
+    resolved_chat_tmpl = (
+        chat_template
+        if chat_template is not None
+        else (getattr(tokenizer, "chat_template", None) or DEFAULT_FLOW_CHAT_TEMPLATE)
+    )
 
     file_type = (
         GGUFFileType.ALL_F32
-        if quantize == "f32"
+        if q_norm == "f32"
         else GGUFFileType.MOSTLY_Q8_0
-        if quantize == "q8_0"
+        if q_norm == "q8_0"
         else GGUFFileType.MOSTLY_F16
     )
 
@@ -307,7 +408,7 @@ def export_to_gguf(
         ("general.name", model_name, GGUFValueType.STRING, None),
         ("general.file_type", int(file_type), GGUFValueType.UINT32, None),
     ]
-    if quantize == "q8_0":
+    if q_norm == "q8_0":
         kv_entries.append(("general.quantization_version", 2, GGUFValueType.UINT32, None))
 
     kv_entries.extend(
@@ -330,20 +431,21 @@ def export_to_gguf(
             (f"{target_arch}.rope.freq_base", float(cfg.rope_theta), GGUFValueType.FLOAT32, None),
             (f"{target_arch}.rope.dimension_count", cfg.head_dim, GGUFValueType.UINT32, None),
             ("tokenizer.ggml.model", "gpt2", GGUFValueType.STRING, None),
-            ("tokenizer.ggml.pre", "gpt-2", GGUFValueType.STRING, None),
+            ("tokenizer.ggml.pre", resolved_pre, GGUFValueType.STRING, None),
             ("tokenizer.ggml.tokens", tokens, GGUFValueType.ARRAY, GGUFValueType.STRING),
             ("tokenizer.ggml.token_type", token_types, GGUFValueType.ARRAY, GGUFValueType.INT32),
             ("tokenizer.ggml.merges", merges, GGUFValueType.ARRAY, GGUFValueType.STRING),
             ("tokenizer.ggml.bos_token_id", tokenizer.bos_id, GGUFValueType.UINT32, None),
             ("tokenizer.ggml.eos_token_id", tokenizer.eos_id, GGUFValueType.UINT32, None),
-            ("tokenizer.ggml.unk_token_id", tokenizer.unk_id, GGUFValueType.UINT32, None),
             ("tokenizer.ggml.padding_token_id", tokenizer.pad_id, GGUFValueType.UINT32, None),
-            ("tokenizer.ggml.add_bos_token", bool(add_bos_token), GGUFValueType.BOOL, None),
+            ("tokenizer.ggml.add_bos_token", resolved_add_bos, GGUFValueType.BOOL, None),
             ("tokenizer.ggml.add_eos_token", bool(add_eos_token), GGUFValueType.BOOL, None),
         ]
     )
-    if chat_template:
-        kv_entries.append(("tokenizer.chat_template", chat_template, GGUFValueType.STRING, None))
+    if unk_tok is not None:
+        kv_entries.append(("tokenizer.ggml.unk_token_id", tokenizer.unk_id, GGUFValueType.UINT32, None))
+    if resolved_chat_tmpl:
+        kv_entries.append(("tokenizer.chat_template", resolved_chat_tmpl, GGUFValueType.STRING, None))
 
     # Collect and encode tensors
     raw_tensors: list[tuple[str, np.ndarray, bool]] = [
@@ -377,8 +479,9 @@ def export_to_gguf(
         raw_tensors.append((f"blk.{i}.ffn_down.weight", _extract_linear_weight(block.ffn.down_proj), False))
 
     encoded_tensors: list[tuple[str, tuple[int, ...], GGMLType, bytes]] = []
+    q_mode: Literal["f32", "f16", "q8_0"] = q_norm  # type: ignore[assignment]
     for name, arr, is_norm in raw_tensors:
-        shape, ggml_type, payload = _encode_tensor(arr, quantize=quantize, is_norm=is_norm)
+        shape, ggml_type, payload = _encode_tensor(arr, quantize=q_mode, is_norm=is_norm)
         encoded_tensors.append((name, shape, ggml_type, payload))
 
     kv_buf = bytearray()
@@ -415,7 +518,7 @@ def export_to_gguf(
     return {
         "output_path": str(out_file),
         "architecture": target_arch,
-        "quantize": quantize,
+        "quantize": q_norm,
         "tensor_count": len(encoded_tensors),
         "kv_count": len(kv_entries),
         "vocab_size": cfg.vocab_size,

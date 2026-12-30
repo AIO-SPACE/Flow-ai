@@ -296,16 +296,23 @@ class SharedRoutedMoE(nn.Module):
         )
         self.last_expert_loads: torch.Tensor | None = None
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self, x: torch.Tensor, top_k_override: int | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         bsz, seq_len, d_model = x.shape
         flat_x = x.reshape(-1, d_model)
         n_tokens = flat_x.shape[0]
+        active_k = (
+            max(1, min(self.n_routed_experts, int(top_k_override)))
+            if top_k_override is not None
+            else self.n_activated
+        )
 
         router_logits = self.router(flat_x)  # (N, E)
         scores = torch.sigmoid(router_logits.float())
         biased_scores = scores + self.expert_bias.unsqueeze(0)
 
-        _, topk_idx = torch.topk(biased_scores, k=self.n_activated, dim=-1)
+        _, topk_idx = torch.topk(biased_scores, k=active_k, dim=-1)
         topk_weights = torch.gather(scores, dim=-1, index=topk_idx)
         topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-8)
         topk_weights = topk_weights.to(x.dtype)
@@ -328,9 +335,9 @@ class SharedRoutedMoE(nn.Module):
         with torch.no_grad():
             one_hot = F.one_hot(topk_idx, num_classes=self.n_routed_experts).sum(dim=1).float()
             counts = one_hot.sum(dim=0)
-            self.last_expert_loads = counts / max(1.0, float(n_tokens * self.n_activated))
+            self.last_expert_loads = counts / max(1.0, float(n_tokens * active_k))
             if self.training and self.use_aux_free and n_tokens > 0:
-                target_count = (n_tokens * self.n_activated) / float(self.n_routed_experts)
+                target_count = (n_tokens * active_k) / float(self.n_routed_experts)
                 load_err = target_count - counts
                 self.expert_bias.add_(self.bias_update_rate * torch.sign(load_err))
 
@@ -340,7 +347,7 @@ class SharedRoutedMoE(nn.Module):
         if not self.use_aux_free and self.aux_loss_coef > 0.0 and n_tokens > 0:
             probs = F.softmax(router_logits.float(), dim=-1)
             p_mean = probs.mean(dim=0)
-            f_mean = one_hot.mean(dim=0) / float(self.n_activated)
+            f_mean = one_hot.mean(dim=0) / float(active_k)
             lb_loss = self.n_routed_experts * torch.sum(p_mean * f_mean)
             aux_loss = aux_loss + self.aux_loss_coef * lb_loss
 
@@ -368,6 +375,7 @@ class FlowBlock(nn.Module):
         kv_cache: KVCache | None = None,
         cache_slot: int | None = None,
         start_pos: int = 0,
+        top_k_override: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         h = x + self.attn(
             self.attn_norm(x),
@@ -378,7 +386,7 @@ class FlowBlock(nn.Module):
         )
         ffn_in = self.ffn_norm(h)
         if self.is_moe:
-            ffn_out, aux_loss = self.ffn(ffn_in)
+            ffn_out, aux_loss = self.ffn(ffn_in, top_k_override=top_k_override)
         else:
             ffn_out = self.ffn(ffn_in)
             aux_loss = x.new_zeros((), dtype=torch.float32)

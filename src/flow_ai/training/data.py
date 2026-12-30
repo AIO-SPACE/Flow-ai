@@ -62,12 +62,14 @@ class SFTDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         examples: Sequence[SFTExample],
         tokenizer: FlowTokenizer,
         max_seq_len: int = 256,
+        add_bos: bool | None = None,
     ) -> None:
         self.samples: list[tuple[torch.Tensor, torch.Tensor]] = []
         pad_id = tokenizer.pad_id
+        use_bos = bool(getattr(tokenizer, "add_bos_token", True)) if add_bos is None else add_bos
 
         for ex in examples:
-            prompt_ids = tokenizer.encode(ex.prompt, add_bos=True, add_eos=False)
+            prompt_ids = tokenizer.encode(ex.prompt, add_bos=use_bos, add_eos=False)
             resp_ids = tokenizer.encode(ex.response, add_bos=False, add_eos=True)
             full = (prompt_ids + resp_ids)[: max_seq_len + 1]
             if len(full) < 2:

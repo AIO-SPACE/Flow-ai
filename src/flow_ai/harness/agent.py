@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -50,6 +52,7 @@ class AgentResult:
     refinements: int = 0
     reasoning_trace: list[str] = field(default_factory=list)
     memory_hits: list[MemoryEntry] = field(default_factory=list)
+    effort: str | None = None
 
 
 class FlowAgent:
@@ -69,6 +72,39 @@ class FlowAgent:
         self.config = config or AgentConfig()
         self.controller = controller or AdaptiveComputeController()
 
+    @contextmanager
+    def _backend_effort_scope(self, effort: str | None):
+        if effort is None:
+            yield
+            return
+        if hasattr(self.backend, "default_effort"):
+            prev = self.backend.default_effort
+            self.backend.default_effort = effort
+            try:
+                yield
+            finally:
+                self.backend.default_effort = prev
+            return
+        if hasattr(self.backend, "effort"):
+            prev = self.backend.effort
+            self.backend.effort = effort
+            try:
+                yield
+            finally:
+                self.backend.effort = prev
+            return
+        yield
+
+    def _generate(self, prompt: str, *, effort: str | None = None, **kwargs: Any):
+        if effort is not None:
+            try:
+                sig = inspect.signature(self.backend.generate)
+                if "effort" in sig.parameters:
+                    kwargs["effort"] = effort
+            except (TypeError, ValueError):
+                pass
+        return self.backend.generate(prompt, **kwargs)
+
     def _build_prompt(self, query: str, memory_context: str) -> str:
         tool_block = (
             f"Tools: {', '.join(self.tools.names())}."
@@ -86,13 +122,15 @@ class FlowAgent:
         prompt: str,
         tool_calls_log: list[dict[str, Any]],
         trace: list[str],
+        effort: str | None = None,
     ) -> str:
         working_prompt = prompt
         full_output_parts: list[str] = []
 
         for _ in range(self.config.max_tool_turns + 1):
-            gen = self.backend.generate(
+            gen = self._generate(
                 working_prompt,
+                effort=effort,
                 max_tokens=self.config.search_config.max_tokens,
                 temperature=0.0,
                 stop=["<|/tool_call|>"],
@@ -135,6 +173,7 @@ class FlowAgent:
         verifier: Any,
         tool_calls_log: list[dict[str, Any]],
         trace: list[str],
+        effort: str | None = None,
     ) -> tuple[str, VerificationResult, int]:
         ver = verifier.verify(candidate_response)
         current = candidate_response
@@ -149,7 +188,7 @@ class FlowAgent:
                 f"Feedback: {ver.feedback}\n"
                 "Fix the issue (use calculator/python tools if helpful) and return the corrected final answer:"
             )
-            current = self._run_react_loop(repair_prompt, tool_calls_log, trace)
+            current = self._run_react_loop(repair_prompt, tool_calls_log, trace, effort=effort)
             ver = verifier.verify(current)
 
         return current, ver, refinements
@@ -160,6 +199,7 @@ class FlowAgent:
         verifier: Any | None = None,
         strategy: str | None = None,
         tags: list[str] | None = None,
+        effort: str | None = None,
     ) -> AgentResult:
         trace: list[str] = []
         tool_calls_log: list[dict[str, Any]] = []
@@ -172,8 +212,15 @@ class FlowAgent:
         has_past_failures = any(h.kind == "lesson" for h in memory_hits)
         active_verifier = verifier if verifier is not None else VerifierSuite([MathVerifier()])
 
+        resolved_effort = effort.strip().lower() if effort is not None else None
         if strategy is not None:
             chosen = strategy
+        elif resolved_effort == "low":
+            chosen = "fast"
+        elif resolved_effort == "medium":
+            chosen = "react"
+        elif resolved_effort == "high":
+            chosen = "tree_of_thought"
         elif self.config.adaptive_compute:
             chosen = self.controller.select_strategy(
                 query,
@@ -186,66 +233,73 @@ class FlowAgent:
         base_prompt = self._build_prompt(query, memory_context)
         raw_response = ""
 
-        if chosen == "fast":
-            raw_response = self.backend.generate(
-                base_prompt,
-                max_tokens=self.config.search_config.max_tokens,
-                temperature=0.0,
-                n=1,
-            )[0].text
-            trace.append(raw_response)
-        elif chosen == "react":
-            raw_response = self._run_react_loop(base_prompt, tool_calls_log, trace)
-        elif chosen == "self_consistency":
-            sc = self_consistency_vote(
-                self.backend,
-                base_prompt,
-                verifier=active_verifier,
-                config=self.config.search_config,
-            )
-            raw_response = sc["winning_candidate"].text
-            trace.append(f"[Self-Consistency consensus={sc['consensus_ratio']:.2f}] {raw_response}")
-        elif chosen == "tree_of_thought":
-            tot = tree_of_thought_search(
-                self.backend,
-                base_prompt,
-                verifier=active_verifier,
-                tools=self.tools,
-                config=self.config.search_config,
-            )
-            raw_response = tot["best_node"].full_text
-            trace.append(
-                f"[Tree-of-Thought expanded={tot['nodes_expanded']} eval={tot['candidates_evaluated']}]"
-            )
-            trace.extend(tot["best_node"].steps)
-        else:
-            raise ValueError(f"Unknown reasoning strategy: {chosen}")
-
-        final_raw, ver, refinements = self._verify_and_repair(
-            base_prompt=base_prompt,
-            candidate_response=raw_response,
-            verifier=active_verifier,
-            tool_calls_log=tool_calls_log,
-            trace=trace,
-        )
-
-        # Escalate fast->tree_of_thought automatically when fast pass + repair still fails
-        if not ver.passed and self.config.escalate_on_failure and chosen in ("fast", "react"):
-            chosen = f"{chosen}->tree_of_thought"
-            tot = tree_of_thought_search(
-                self.backend,
-                base_prompt,
-                verifier=active_verifier,
-                tools=self.tools,
-                config=self.config.search_config,
-            )
-            escalated_raw = tot["best_node"].full_text
-            escalated_ver = active_verifier.verify(escalated_raw)
-            if escalated_ver.score >= ver.score or escalated_ver.passed:
-                final_raw = escalated_raw
-                ver = escalated_ver
-                trace.append("[Escalated to Tree-of-Thought]")
+        with self._backend_effort_scope(resolved_effort):
+            if chosen == "fast":
+                raw_response = self._generate(
+                    base_prompt,
+                    effort=resolved_effort,
+                    max_tokens=self.config.search_config.max_tokens,
+                    temperature=0.0,
+                    n=1,
+                )[0].text
+                trace.append(raw_response)
+            elif chosen == "react":
+                raw_response = self._run_react_loop(
+                    base_prompt, tool_calls_log, trace, effort=resolved_effort
+                )
+            elif chosen == "self_consistency":
+                sc = self_consistency_vote(
+                    self.backend,
+                    base_prompt,
+                    verifier=active_verifier,
+                    config=self.config.search_config,
+                )
+                raw_response = sc["winning_candidate"].text
+                trace.append(
+                    f"[Self-Consistency consensus={sc['consensus_ratio']:.2f}] {raw_response}"
+                )
+            elif chosen == "tree_of_thought":
+                tot = tree_of_thought_search(
+                    self.backend,
+                    base_prompt,
+                    verifier=active_verifier,
+                    tools=self.tools,
+                    config=self.config.search_config,
+                )
+                raw_response = tot["best_node"].full_text
+                trace.append(
+                    f"[Tree-of-Thought expanded={tot['nodes_expanded']} eval={tot['candidates_evaluated']}]"
+                )
                 trace.extend(tot["best_node"].steps)
+            else:
+                raise ValueError(f"Unknown reasoning strategy: {chosen}")
+
+            final_raw, ver, refinements = self._verify_and_repair(
+                base_prompt=base_prompt,
+                candidate_response=raw_response,
+                verifier=active_verifier,
+                tool_calls_log=tool_calls_log,
+                trace=trace,
+                effort=resolved_effort,
+            )
+
+            # Escalate fast->tree_of_thought automatically when fast pass + repair still fails
+            if not ver.passed and self.config.escalate_on_failure and chosen in ("fast", "react"):
+                chosen = f"{chosen}->tree_of_thought"
+                tot = tree_of_thought_search(
+                    self.backend,
+                    base_prompt,
+                    verifier=active_verifier,
+                    tools=self.tools,
+                    config=self.config.search_config,
+                )
+                escalated_raw = tot["best_node"].full_text
+                escalated_ver = active_verifier.verify(escalated_raw)
+                if escalated_ver.score >= ver.score or escalated_ver.passed:
+                    final_raw = escalated_raw
+                    ver = escalated_ver
+                    trace.append("[Escalated to Tree-of-Thought]")
+                    trace.extend(tot["best_node"].steps)
 
         extracted = ver.extracted_answer or extract_final_answer(final_raw) or final_raw.strip()
 
@@ -276,4 +330,5 @@ class FlowAgent:
             refinements=refinements,
             reasoning_trace=trace,
             memory_hits=memory_hits,
+            effort=resolved_effort,
         )

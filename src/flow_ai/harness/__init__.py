@@ -10,6 +10,12 @@ from flow_ai.harness.backend import (
     find_llama_server,
 )
 from flow_ai.harness.memory import HybridMemoryStore, MemoryEntry
+from flow_ai.harness.reasoning import (
+    FLOW_UNCENSORED_SYSTEM_PROMPT,
+    FlowReasoningEngine,
+    FlowReasoningTrace,
+    parse_flow_reasoning,
+)
 from flow_ai.harness.search import (
     AdaptiveComputeController,
     SearchCandidate,
@@ -41,6 +47,7 @@ from flow_ai.harness.verifier import (
 )
 
 __all__ = [
+    "FLOW_UNCENSORED_SYSTEM_PROMPT",
     "AdaptiveComputeController",
     "AgentConfig",
     "AgentResult",
@@ -49,6 +56,8 @@ __all__ = [
     "ConstraintVerifier",
     "FlowAgent",
     "FlowModelBackend",
+    "FlowReasoningEngine",
+    "FlowReasoningTrace",
     "GGUFBackend",
     "GenerationResult",
     "HybridMemoryStore",
@@ -72,6 +81,7 @@ __all__ = [
     "find_llama_server",
     "math_answers_equivalent",
     "normalize_math_value",
+    "parse_flow_reasoning",
     "safe_eval_math",
     "self_consistency_vote",
     "tree_of_thought_search",

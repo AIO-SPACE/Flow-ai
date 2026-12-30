@@ -79,7 +79,7 @@ def main() -> None:
         n_heads=4,
         n_kv_heads=2,
         d_ff=384,
-        max_seq_len=256,
+        max_seq_len=2048,
         qk_norm=True,
     )
     student_cfg = flow_gguf_compat(
@@ -89,7 +89,7 @@ def main() -> None:
         n_heads=4,
         n_kv_heads=2,
         d_ff=288,
-        max_seq_len=256,
+        max_seq_len=2048,
         qk_norm=True,
     )
 

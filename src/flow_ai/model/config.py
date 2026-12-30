@@ -65,6 +65,18 @@ class FlowConfig:
     # Multi-Token Prediction (MTP) for planning & self-speculative decoding
     mtp_steps: int = 0
 
+    # Dynamic parameter scaling & effort control ("low", "medium", "high")
+    enable_dynamic_scaling: bool = True
+    max_dynamic_loops: int | None = None
+
+    # Omni multimodal configuration (vision + audio)
+    vision_enabled: bool = False
+    vision_image_size: int = 224
+    vision_patch_size: int = 16
+    audio_enabled: bool = False
+    audio_n_mels: int = 64
+    audio_sample_rate: int = 16000
+
     def __post_init__(self) -> None:
         if self.d_model % self.n_heads != 0:
             raise ValueError(
@@ -82,6 +94,10 @@ class FlowConfig:
             raise ValueError(
                 "Invalid loop range: "
                 f"[{self.loop_start_layer}, {self.loop_end_layer}) for n_layers={self.n_layers}."
+            )
+        if self.max_dynamic_loops is not None and self.max_dynamic_loops < self.loop_count:
+            raise ValueError(
+                f"max_dynamic_loops ({self.max_dynamic_loops}) cannot be less than loop_count ({self.loop_count})."
             )
         self.moe_layers = tuple(sorted(set(self.moe_layers)))
         for idx in self.moe_layers:
@@ -108,6 +124,41 @@ class FlowConfig:
         """Total transformer blocks executed per forward pass (accounting for loops)."""
         looped_span = (self.loop_end_layer or self.n_layers) - self.loop_start_layer
         return (self.n_layers - looped_span) + looped_span * self.loop_count
+
+    def resolve_effort_loops(self, effort: str | None = None) -> int:
+        """Map an effort tier ('low', 'medium', 'high') to active recurrent loop count."""
+        if not self.enable_dynamic_scaling or effort is None:
+            return self.loop_count
+        level = effort.lower().strip()
+        max_loops = self.max_dynamic_loops or max(self.loop_count, 3)
+        if level == "low":
+            return 1
+        if level == "medium":
+            return self.loop_count
+        if level == "high":
+            return max_loops
+        raise ValueError(f"Unsupported effort level: {effort!r}. Expected 'low', 'medium', 'high', or None.")
+
+    def resolve_effort_experts(self, effort: str | None = None) -> int:
+        """Map an effort tier ('low', 'medium', 'high') to active routed MoE experts."""
+        if not self.moe_layers:
+            return 0
+        if not self.enable_dynamic_scaling or effort is None:
+            return self.n_activated_experts
+        level = effort.lower().strip()
+        if level == "low":
+            return 1
+        if level == "medium":
+            return self.n_activated_experts
+        if level == "high":
+            return min(self.n_routed_experts, self.n_activated_experts + 1)
+        raise ValueError(f"Unsupported effort level: {effort!r}. Expected 'low', 'medium', 'high', or None.")
+
+    def effective_depth_for(self, effort: str | None = None) -> int:
+        """Total transformer blocks executed under the requested effort level."""
+        loops = self.resolve_effort_loops(effort)
+        looped_span = (self.loop_end_layer or self.n_layers) - self.loop_start_layer
+        return (self.n_layers - looped_span) + looped_span * loops
 
     def is_moe_layer(self, layer_idx: int) -> bool:
         return layer_idx in self.moe_layers
@@ -278,4 +329,75 @@ def flow_gguf_compat(
         moe_layers=(),
         mtp_steps=0,
     )
+
+
+def flow_omni_cpu(vocab_size: int = 2048) -> FlowConfig:
+    """CPU-trainable (~15M) Omni + Dynamic Effort + Latent Recurrent FlowConfig."""
+    return FlowConfig(
+        vocab_size=vocab_size,
+        d_model=320,
+        n_layers=6,
+        n_heads=8,
+        n_kv_heads=2,
+        d_ff=896,
+        max_seq_len=512,
+        rope_theta=100000.0,
+        qk_norm=True,
+        tie_word_embeddings=True,
+        sliding_window=256,
+        sliding_window_pattern=3,
+        loop_count=2,
+        loop_start_layer=1,
+        loop_end_layer=5,
+        max_dynamic_loops=3,
+        moe_layers=(1, 3, 4),
+        n_routed_experts=6,
+        n_shared_experts=1,
+        n_activated_experts=2,
+        moe_intermediate_size=448,
+        mtp_steps=1,
+        enable_dynamic_scaling=True,
+        vision_enabled=True,
+        vision_image_size=64,
+        vision_patch_size=8,
+        audio_enabled=True,
+        audio_n_mels=32,
+        audio_sample_rate=16000,
+    )
+
+
+def flow_omni_1b(vocab_size: int = 49152) -> FlowConfig:
+    """1B-scale Omni SLM (~1.03B total params) with dynamic parameter scaling + vision/audio."""
+    return FlowConfig(
+        vocab_size=vocab_size,
+        d_model=1536,
+        n_layers=20,
+        n_heads=12,
+        n_kv_heads=4,
+        d_ff=4096,
+        max_seq_len=16384,
+        rope_theta=500000.0,
+        qk_norm=True,
+        tie_word_embeddings=True,
+        sliding_window=2048,
+        sliding_window_pattern=4,
+        loop_count=2,
+        loop_start_layer=4,
+        loop_end_layer=16,
+        max_dynamic_loops=3,
+        moe_layers=(2, 4, 6, 8, 10, 12, 14, 16, 18),
+        n_routed_experts=8,
+        n_shared_experts=1,
+        n_activated_experts=2,
+        moe_intermediate_size=1536,
+        mtp_steps=2,
+        enable_dynamic_scaling=True,
+        vision_enabled=True,
+        vision_image_size=224,
+        vision_patch_size=16,
+        audio_enabled=True,
+        audio_n_mels=64,
+        audio_sample_rate=16000,
+    )
+
 

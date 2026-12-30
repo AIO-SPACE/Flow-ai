@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 from collections.abc import Sequence
 from contextlib import nullcontext
@@ -16,12 +17,21 @@ from flow_ai.model.config import (
     flow_micro_125m,
     flow_mini_350m,
     flow_nano_35m,
+    flow_omni_1b,
+    flow_omni_cpu,
     flow_tiny_dev,
 )
 from flow_ai.model.gguf import export_to_gguf, load_gguf_metadata
-from flow_ai.model.quantize import quantize_model
+from flow_ai.model.omni import FlowOmniModel
+from flow_ai.model.quantize import near_lossless_quantize, quantize_model
 from flow_ai.model.transformer import FlowTransformer
 from flow_ai.training.tokenizer import FlowTokenizer
+
+
+def _load_flow_checkpoint(ckpt_dir: Path) -> Any:
+    if (ckpt_dir / "omni_meta.json").is_file():
+        return FlowOmniModel.load_checkpoint(ckpt_dir)
+    return FlowTransformer.load_checkpoint(ckpt_dir)
 
 
 def cmd_info() -> int:
@@ -30,14 +40,16 @@ def cmd_info() -> int:
         "flow-nano-35m": flow_nano_35m(32768),
         "flow-micro-125m": flow_micro_125m(32768),
         "flow-mini-350m": flow_mini_350m(49152),
+        "flow-omni-cpu": flow_omni_cpu(2048),
+        "flow-omni-1b": flow_omni_1b(49152),
     }
     rows = []
     for name, cfg in presets.items():
-        # Estimate size quickly for tiny/nano or instantiate metadata for small configs
         if name in ("flow-tiny-dev", "flow-nano-35m"):
             m = FlowTransformer(cfg)
             counts = m.count_parameters()
             _, q8 = quantize_model(m, bits=8)
+            _, q8_nl = near_lossless_quantize(m)
             _, q4 = quantize_model(m, bits=4)
             rows.append(
                 {
@@ -47,23 +59,52 @@ def cmd_info() -> int:
                     "effective_depth": cfg.effective_depth,
                     "moe_layers": len(cfg.moe_layers),
                     "mtp_steps": cfg.mtp_steps,
+                    "dynamic_scaling": cfg.enable_dynamic_scaling,
                     **counts,
                     "fp32_mb": q8["before_mb"],
                     "int8_mb": q8["after_mb"],
+                    "int8_near_lossless_mb": round(q8_nl["after_mb"], 2),
                     "int4_mb": q4["after_mb"],
                 }
             )
         else:
-            # Analytical parameter estimate for large presets to stay instant
+            # Analytical parameter estimate for large/multimodal presets to stay instant on CPU
             emb = cfg.vocab_size * cfg.d_model
-            qkv = cfg.d_model * (cfg.n_heads + 2 * cfg.n_kv_heads) * cfg.head_dim + cfg.n_heads * cfg.head_dim * cfg.d_model
+            qkv = (
+                cfg.d_model * (cfg.n_heads + 2 * cfg.n_kv_heads) * cfg.head_dim
+                + cfg.n_heads * cfg.head_dim * cfg.d_model
+            )
             dense_ff = 3 * cfg.d_model * cfg.d_ff
-            moe_ff = (cfg.n_routed_experts + cfg.n_shared_experts) * 3 * cfg.d_model * (cfg.moe_intermediate_size or cfg.d_ff // 2)
-            active_moe_ff = (cfg.n_activated_experts + cfg.n_shared_experts) * 3 * cfg.d_model * (cfg.moe_intermediate_size or cfg.d_ff // 2)
+            moe_intermediate = cfg.moe_intermediate_size or cfg.d_ff // 2
+            moe_ff = (cfg.n_routed_experts + cfg.n_shared_experts) * 3 * cfg.d_model * moe_intermediate
             n_moe = len(cfg.moe_layers)
             n_dense = cfg.n_layers - n_moe
             total = emb + cfg.n_layers * qkv + n_dense * dense_ff + n_moe * moe_ff
-            active = emb + cfg.n_layers * qkv + n_dense * dense_ff + n_moe * active_moe_ff
+
+            def _active_params(
+                level: str | None,
+                *,
+                _cfg: Any = cfg,
+                _emb: int = emb,
+                _qkv: int = qkv,
+                _dense_ff: int = dense_ff,
+                _moe_int: int = moe_intermediate,
+                _n_moe: int = n_moe,
+                _n_dense: int = n_dense,
+            ) -> int:
+                used_k = _cfg.resolve_effort_experts(level)
+                active_moe_ff = (used_k + _cfg.n_shared_experts) * 3 * _cfg.d_model * _moe_int
+                return _emb + _cfg.n_layers * _qkv + _n_dense * _dense_ff + _n_moe * active_moe_ff
+
+            effort_profiles = {
+                level: {
+                    "loops": cfg.resolve_effort_loops(level),
+                    "effective_depth": cfg.effective_depth_for(level),
+                    "routed_experts": cfg.resolve_effort_experts(level),
+                    "active_params": _active_params(level),
+                }
+                for level in ("low", "medium", "high")
+            }
             rows.append(
                 {
                     "preset": name,
@@ -72,8 +113,13 @@ def cmd_info() -> int:
                     "effective_depth": cfg.effective_depth,
                     "moe_layers": n_moe,
                     "mtp_steps": cfg.mtp_steps,
+                    "vision_enabled": cfg.vision_enabled,
+                    "audio_enabled": cfg.audio_enabled,
+                    "dynamic_scaling": cfg.enable_dynamic_scaling,
                     "total_params": total,
-                    "active_params_per_token": active,
+                    "active_params_per_token": _active_params(None),
+                    "effort_profiles": effort_profiles,
+                    "approx_q8_near_lossless_mb": round((total * 1.06) / (1024 * 1024), 2),
                     "approx_int4_mb": round((total * 0.5) / (1024 * 1024), 2),
                 }
             )
@@ -106,31 +152,81 @@ def cmd_export_gguf(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    meta = load_gguf_metadata(args.gguf)["metadata"]
-    has_chat_tmpl = bool(meta.get("tokenizer.chat_template"))
-    use_chat = not args.raw and (args.chat or has_chat_tmpl)
+    images = args.image or None
+    audios = args.audio or None
+    reasoning_mode: str | None = args.think
 
-    with GGUFBackend(
-        args.gguf,
-        ctx_size=args.ctx_size,
-        threads=args.threads,
-        chat_mode=use_chat,
-    ) as backend:
+    ctx_mgr: Any = nullcontext()
+    if args.checkpoint:
+        ckpt_dir = Path(args.checkpoint)
+        model = _load_flow_checkpoint(ckpt_dir)
+        tok = FlowTokenizer.load(ckpt_dir / "tokenizer.json")
+        backend: Any = FlowModelBackend(model=model, tokenizer=tok, default_effort=args.effort)
+        use_chat = not args.raw
+    else:
+        meta = load_gguf_metadata(args.gguf)["metadata"]
+        has_chat_tmpl = bool(meta.get("tokenizer.chat_template"))
+        use_chat = not args.raw and (
+            args.chat or has_chat_tmpl or bool(images) or bool(audios) or bool(args.mmproj)
+        )
+        backend = GGUFBackend(
+            args.gguf,
+            mmproj_path=args.mmproj,
+            ctx_size=args.ctx_size,
+            threads=args.threads,
+            chat_mode=use_chat,
+            effort=args.effort,
+            reasoning=reasoning_mode,
+            reasoning_budget=args.reasoning_budget,
+        )
+        ctx_mgr = backend
+
+    with ctx_mgr:
         if args.prompt is not None:
-            res = backend.generate(
-                args.prompt,
-                max_tokens=args.max_tokens,
-                temperature=args.temp,
-                top_p=args.top_p,
-                n=1,
-            )[0]
+            if use_chat:
+                messages: list[dict[str, Any]] = []
+                if args.system:
+                    messages.append({"role": "system", "content": args.system})
+                messages.append({"role": "user", "content": args.prompt})
+                res = backend.chat(
+                    messages,
+                    max_tokens=args.max_tokens,
+                    temperature=args.temp,
+                    top_p=args.top_p,
+                    images=images,
+                    audios=audios,
+                    reasoning=reasoning_mode,
+                    reasoning_effort=args.effort,
+                )
+            else:
+                gen_sig = inspect.signature(backend.generate).parameters
+                gen_kwargs: dict[str, Any] = {
+                    "max_tokens": args.max_tokens,
+                    "temperature": args.temp,
+                    "top_p": args.top_p,
+                    "n": 1,
+                }
+                if "effort" in gen_sig:
+                    gen_kwargs["effort"] = args.effort
+                if images and "images" in gen_sig:
+                    gen_kwargs["images"] = images
+                if audios:
+                    if "audios" in gen_sig:
+                        gen_kwargs["audios"] = audios
+                    elif "audio" in gen_sig:
+                        gen_kwargs["audio"] = audios
+                res = backend.generate(args.prompt, **gen_kwargs)[0]
+            if args.show_thinking and res.thinking:
+                print(f"[Thinking]\n{res.thinking}\n[/Thinking]\n")
             print(res.text)
             return 0
 
-        history: list[dict[str, str]] = []
+        history: list[dict[str, Any]] = []
         if args.system:
             history.append({"role": "system", "content": args.system})
 
+        pending_images = images
+        pending_audios = audios
         while True:
             try:
                 user_text = input("You: ").strip()
@@ -145,8 +241,16 @@ def cmd_run(args: argparse.Namespace) -> int:
                     max_tokens=args.max_tokens,
                     temperature=args.temp,
                     top_p=args.top_p,
+                    images=pending_images,
+                    audios=pending_audios,
+                    reasoning=reasoning_mode,
+                    reasoning_effort=args.effort,
                 )
+                pending_images = None
+                pending_audios = None
                 history.append({"role": "assistant", "content": out.text})
+                if args.show_thinking and out.thinking:
+                    print(f"[Thinking]\n{out.thinking}\n[/Thinking]")
                 print(f"Assistant: {out.text}")
             else:
                 out = backend.generate(
@@ -155,7 +259,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                     temperature=args.temp,
                     top_p=args.top_p,
                     n=1,
+                    effort=args.effort,
                 )[0]
+                if args.show_thinking and out.thinking:
+                    print(f"[Thinking]\n{out.thinking}\n[/Thinking]")
                 print(f"Model: {out.text}")
     return 0
 
@@ -165,9 +272,12 @@ def cmd_solve(args: argparse.Namespace) -> int:
     if args.gguf:
         backend: Any = GGUFBackend(
             args.gguf,
+            mmproj_path=args.mmproj,
             ctx_size=args.ctx_size,
             threads=args.threads,
             chat_mode=args.chat_mode,
+            effort=args.effort,
+            reasoning=args.think,
         )
         ctx_mgr = backend
     elif args.base_url and args.model:
@@ -175,9 +285,10 @@ def cmd_solve(args: argparse.Namespace) -> int:
             model=args.model, base_url=args.base_url, api_key=args.api_key
         )
     elif args.checkpoint:
-        model = FlowTransformer.load_checkpoint(args.checkpoint)
-        tok = FlowTokenizer.load(f"{args.checkpoint}/tokenizer.json")
-        backend = FlowModelBackend(model=model, tokenizer=tok)
+        ckpt_dir = Path(args.checkpoint)
+        model = _load_flow_checkpoint(ckpt_dir)
+        tok = FlowTokenizer.load(ckpt_dir / "tokenizer.json")
+        backend = FlowModelBackend(model=model, tokenizer=tok, default_effort=args.effort)
     else:
         from flow_ai.eval.benchmark import SimulatedWeakSLMBackend
 
@@ -197,7 +308,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
             agent = FlowAgent(backend=backend, config=agent_cfg)
         else:
             agent = FlowAgent(backend=backend)
-        res = agent.solve(args.query, strategy=args.strategy)
+        res = agent.solve(args.query, strategy=args.strategy, effort=args.effort)
     print(
         json.dumps(
             {
@@ -224,32 +335,59 @@ def main(argv: Sequence[str] | None = None) -> int:
     exp_p = sub.add_parser("export-gguf", help="Export a FlowTransformer checkpoint to GGUF")
     exp_p.add_argument("--checkpoint", required=True, help="Saved checkpoint directory")
     exp_p.add_argument("--output", required=True, help="Target .gguf file path")
-    exp_p.add_argument("--dtype", choices=["f32", "f16", "q8_0"], default="f16")
+    exp_p.add_argument("--dtype", choices=["f32", "f16", "q8_0", "q4_k_m", "q5_k_m", "q6_k"], default="f16")
     exp_p.add_argument("--name", default="Flow-AI", help="Model name stored in GGUF metadata")
     exp_p.add_argument("--arch", choices=["auto", "qwen3", "llama"], default="auto")
     exp_p.add_argument("--drop-mtp", action="store_true", help="Omit auxiliary MTP heads if present")
     exp_p.add_argument("--tokenizer", help="Optional path to tokenizer.json")
 
-    run_p = sub.add_parser("run", help="Run a .gguf model directly via llama.cpp")
-    run_p.add_argument("--gguf", required=True, help="Path to .gguf model file")
+    run_p = sub.add_parser("run", help="Run a Flow-AI checkpoint or .gguf model directly")
+    run_p.add_argument("--checkpoint", help="Path to native FlowTransformer / FlowOmniModel checkpoint directory")
+    run_p.add_argument("--gguf", help="Path to .gguf model file")
+    run_p.add_argument("--mmproj", help="Optional path to multimodal projector .gguf (vision/audio)")
+    run_p.add_argument("--image", action="append", help="Path to an input image file (repeatable)")
+    run_p.add_argument("--audio", action="append", help="Path to an input audio file (repeatable)")
     run_p.add_argument("-p", "--prompt", help="Prompt for single-turn inference (omit for interactive chat)")
-    run_p.add_argument("--system", help="Optional system prompt for interactive chat")
+    run_p.add_argument("--system", help="Optional system prompt for chat mode")
     run_p.add_argument("-n", "--max-tokens", type=int, default=512)
-    run_p.add_argument("-c", "--ctx-size", type=int, default=2048)
+    run_p.add_argument("-c", "--ctx-size", type=int, default=4096)
     run_p.add_argument("--temp", type=float, default=0.7)
     run_p.add_argument("--top-p", type=float, default=0.95)
     run_p.add_argument("-t", "--threads", type=int, default=None)
+    run_p.add_argument(
+        "--effort",
+        choices=["low", "medium", "high", "auto"],
+        default=None,
+        help="Dynamic compute & reasoning effort level",
+    )
+    think_grp = run_p.add_mutually_exclusive_group()
+    think_grp.add_argument("--think", dest="think", action="store_const", const="on", help="Enable thinking mode")
+    think_grp.add_argument("--no-think", dest="think", action="store_const", const="off", help="Disable thinking mode")
+    run_p.set_defaults(think=None)
+    run_p.add_argument("--reasoning-budget", type=int, default=None, help="Thinking token budget (-1 unrestricted)")
+    run_p.add_argument("--show-thinking", action="store_true", help="Print model reasoning trace before final output")
     run_p.add_argument("--chat", action="store_true", help="Force chat template mode")
     run_p.add_argument("--raw", action="store_true", help="Force raw prompt completion mode")
 
     solve_p = sub.add_parser("solve", help="Solve a prompt using FlowAgent")
     solve_p.add_argument("query", help="Prompt or task to solve")
     solve_p.add_argument("--strategy", choices=["fast", "react", "self_consistency", "tree_of_thought"])
-    solve_p.add_argument("--checkpoint", help="Path to saved FlowTransformer checkpoint directory")
+    solve_p.add_argument(
+        "--effort",
+        choices=["low", "medium", "high", "auto"],
+        default=None,
+        help="Dynamic parameter scaling & reasoning effort level",
+    )
+    solve_p.add_argument("--checkpoint", help="Path to saved FlowTransformer/FlowOmniModel checkpoint directory")
     solve_p.add_argument("--gguf", help="Path to local .gguf model file")
-    solve_p.add_argument("--ctx-size", type=int, default=2048)
+    solve_p.add_argument("--mmproj", help="Optional path to multimodal projector .gguf")
+    solve_p.add_argument("--ctx-size", type=int, default=4096)
     solve_p.add_argument("-t", "--threads", type=int, default=None)
     solve_p.add_argument("--chat-mode", action="store_true", help="Use chat completions API for GGUF")
+    solve_grp = solve_p.add_mutually_exclusive_group()
+    solve_grp.add_argument("--think", dest="think", action="store_const", const="on", help="Enable thinking mode")
+    solve_grp.add_argument("--no-think", dest="think", action="store_const", const="off", help="Disable thinking mode")
+    solve_p.set_defaults(think=None)
     solve_p.add_argument("--compact", action="store_true", help="Use compact prompt format for tiny trained checkpoints")
     solve_p.add_argument("--base-url", help="OpenAI-compatible endpoint base URL")
     solve_p.add_argument("--model", help="Remote model name")
@@ -263,6 +401,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "export-gguf":
         return cmd_export_gguf(args)
     if args.command == "run":
+        if not args.checkpoint and not args.gguf:
+            parser.error("'run' requires either --checkpoint or --gguf.")
         return cmd_run(args)
     if args.command == "solve":
         return cmd_solve(args)
