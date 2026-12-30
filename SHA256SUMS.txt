@@ -1,0 +1,6 @@
+52c9d1384d454ca1403bca49a9a0241a28b39e0f9d94fe7769b1104c403cc9a9  flow-ai-qwen3-0.6b-fusion-q4_k_m.gguf
+5c295977f6a3db05db835c99d632a8dad5e8b6e00e0e93fbde0efae45b761ec1  flow-ai-qwen3-0.6b-fusion-q4_k_m.gguf.part00
+d083df0af1756156e0fdb8681c88a31e5a93894da2646e98b3f6b27c1c096610  flow-ai-qwen3-0.6b-fusion-q4_k_m.gguf.part01
+676fbd03cdff3974da298c4d00f2d072d44b7e689767dda6713e15c7c78494e2  flow-ai-qwen3-0.6b-fusion-q4_k_m.gguf.part02
+3a0f2a15f8755be72a04eb0c9a6ef6b5e7102596c9c694864000f52e19e14df8  flow-ai-qwen3-0.6b-fusion-q4_k_m.gguf.part03
+f12180933737a86071340d99fe4a4b84aa54939e858f95288c6468b3177a37ef  flow-ai-qwen3-0.6b-fusion-q4_k_m.gguf.part04

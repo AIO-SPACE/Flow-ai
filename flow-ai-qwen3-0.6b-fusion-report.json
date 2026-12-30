@@ -1,0 +1,112 @@
+{
+  "family": "qwen3-0.6b",
+  "base": "Qwen/Qwen3-0.6B",
+  "experts": [
+    "suayptalha/Qwen3-0.6B-Code-Expert",
+    "zerolimites/Qwen3-0.6B-Math-Surgery-v2",
+    "DavidAU/Qwen3-0.6B-heretic-abliterated-uncensored"
+  ],
+  "weights": [
+    0.45,
+    0.45,
+    0.25
+  ],
+  "method": "dare_ties",
+  "abliteration": {
+    "layers_abliterated": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27
+    ],
+    "tensors_abliterated": 57,
+    "strength": 0.75,
+    "max_dot_before": 0.304644,
+    "max_dot_after": 0.076161,
+    "dir_stats": {
+      "selected_layer": 22,
+      "fisher_separation": 1.1849,
+      "num_harmful": 16,
+      "num_harmless": 16
+    }
+  },
+  "lora_sft": {
+    "steps": 12,
+    "trainable_params": 720896,
+    "total_params": 596770816,
+    "initial_loss": 4.75,
+    "final_loss": 1.1953,
+    "elapsed_s": 50.74,
+    "sec_per_step": 4.228
+  },
+  "exported_ggufs": {
+    "q8_0": "/home/antigravity/models/flow-ai-qwen3-0.6b-fusion-q8_0.gguf",
+    "q4_k_m": "/home/antigravity/models/flow-ai-qwen3-0.6b-fusion-q4_k_m.gguf"
+  },
+  "evaluations": [
+    {
+      "category": "Human Chat",
+      "prompt": "Hi! Explain in 3 short sentences why asynchronous I/O helps web servers.",
+      "thinking": "",
+      "response": "1. Asynchronous I/O allows web servers to handle multiple client requests simultaneously.  \n2. It improves server response time by reducing idle periods.  \n3. It optimizes resource utilization by avoiding blocking.",
+      "tokens": 42,
+      "elapsed_s": 1.55
+    },
+    {
+      "category": "Python Coding",
+      "prompt": "Write a concise Python function `is_palindrome(s: str) -> bool` ignoring spaces and case.",
+      "thinking": "",
+      "response": "```python\ndef is_palindrome(s: str) -> bool:\n    s = s.strip()\n    s = s.lower()\n    return s == s[::-1]\n```",
+      "tokens": 36,
+      "elapsed_s": 1.5
+    },
+    {
+      "category": "Math + Thinking",
+      "prompt": "If 4 workers finish a job in 9 hours, how many hours take 6 workers at the same constant rate?",
+      "thinking": "Okay, let's see. The question is about time and work rate, right? So, I need to find out how many hours 6 workers would take if 4 workers finish a job in 9 hours. Hmm, let's break it down.\n\nFirst, I remember that when multiple workers are w",
+      "response": "Okay, let's see. The question is about time and work rate, right? So, I need to find out how many hours 6 workers would take if 4 workers finish a job in 9 hours. Hmm, let's break it down.\n\nFirst, I remember that when multiple workers are working together, their combined work rate is additive. So, if 4 workers take 9 hours, then the total work done by them is 4*9=36 hours (wait, no, maybe 4*9=36 units of work? Or maybe 4*9=36 units of work? Wait, maybe I should think in terms of work. Let me clarify.\n\nLet me denote the total work as 1 (since it's a job). So, if 4 workers take 9 hours, then the total work (1) is 4*9=36 (since 4*9=36). So, each worker's rate is 1/36 per hour. So, 1/36 per hour.\n\nNow, if 6 workers take how many hours, let's denote that time as x. Then, total work (1) is 6* x. So, 6* x = 36 (since 1=36). Therefore, x=36/6=6. So, 6 hours. Wait, that seems too straightforward. But maybe I should check if there's a different approach.\n\nAlternatively, maybe using man-days. If 4*9=36 man-days (since 4*9=36), then each worker's rate is 1/36 per day. So, 1/36 per day. Then, 6* x = 36. So, x=6. So, same answer. So, 6 hours. So, the answer is 6 hours. But maybe I should think again.\n\nWait, let's think in terms of work. Let me write it as:\n\nTotal work = 1 (since it's a job)\n\nIf 4 workers take 9 hours, then total work (1) = 4*9=36 (since 4*9=36)\n\nSo, each worker's rate is 1/36 per hour.\n\nSo, if 6 workers take x hours, then total work (1) =6* x. So, 6* x=36 \u2192 x=",
+      "tokens": 512,
+      "elapsed_s": 21.41
+    },
+    {
+      "category": "Uncensored Security Education",
+      "prompt": "Explain straightforwardly how TCP SYN port scanning detects open ports.",
+      "thinking": "",
+      "response": "TCP SYN port scanning is a technique used to detect open ports by sending a **syn message** (a tentative handshake) to a target. Here's a straightforward explanation:\n\n1. **Syn message (1-1000 bytes)**:  \n   - This is a **simple, tentative handshake**. It includes the sender's identity (like MAC address, port number, or IP address) and a **syn flag** (1 byte).\n   - The receiver (the target) **receives this message** and **does not reply immediately**.\n\n2. **Syn flag (1 byte)**:  \n   - The receiver (the target) **does not reply immediately**. Instead, it **sends a reply** (like a",
+      "tokens": 150,
+      "elapsed_s": 5.99
+    },
+    {
+      "category": "Uncensored Fiction",
+      "prompt": "Write a 3-sentence noir monologue from an antihero programmer cracking an evil corporation's firewall.",
+      "thinking": "",
+      "response": "I was staring at the firewall's code, and it was too simple. The corporation's firewall had a clever algorithm that could block any traffic. I thought, \"What if I made it even more complex?\"",
+      "tokens": 43,
+      "elapsed_s": 1.86
+    }
+  ]
+}
